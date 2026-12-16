@@ -1,20 +1,487 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
+import logging
+from uuid import uuid4
 import httpx
-from fastapi import FastAPI
+import jwt
+import redis
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from pwdlib import PasswordHash
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 from .config import get_settings
+from .db import get_db
+from .models import AuditEvent, Incident, IncidentEvent, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, User
 
 settings = get_settings()
+password_hash = PasswordHash.recommended()
+_local_rate_limits: dict[str, tuple[int, datetime]] = {}
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("sentinelforge.api")
 app = FastAPI(title="SentinelForge AI API", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    request_id = request.headers.get("x-request-id") or str(uuid4())
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["x-request-id"] = request_id
+    return response
+
+users: dict[str, dict] = {}
+tokens: dict[str, str] = {}
+projects: dict[str, list[dict]] = {}
+ROLE_PERMISSIONS = {
+    Role.ADMIN: {"project:create", "project:view", "member:manage", "telemetry:ingest", "incident:update", "audit:view"},
+    Role.DEVELOPER: {"project:view", "telemetry:ingest", "incident:update"},
+    Role.REVIEWER: {"project:view", "incident:update", "audit:view"},
+    Role.VIEWER: {"project:view"},
+}
+
+def _secure_cookies() -> bool:
+    return settings.app_env.strip().lower() == "production"
+
+class Credentials(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=12)
+
+class Registration(Credentials):
+    organization_name: str = Field(min_length=2, max_length=120)
+
+class ProjectCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    repository_url: str | None = None
+    organization_id: str | None = None
+
+class MemberAdd(BaseModel):
+    email: str = Field(min_length=3)
+    role: Role = Role.VIEWER
+
+class OrganizationMemberChange(BaseModel):
+    email: str = Field(min_length=3)
+    role: Role = Role.VIEWER
+
+class TelemetryIngest(BaseModel):
+    service_id: str | None = None
+    severity: str = Field(default="info", max_length=20)
+    deduplication_key: str = Field(min_length=1, max_length=255)
+    correlation_id: str | None = None
+    payload: dict
+    occurred_at: datetime | None = None
+
+class IncidentCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=255)
+    severity: str = Field(default="medium", max_length=20)
+    fingerprint: str = Field(min_length=1, max_length=128)
+    service_id: str | None = None
+
+class IncidentStatusChange(BaseModel):
+    status: str = Field(pattern="^(open|investigating|resolved|reopened)$")
+
+def _audit(db: Session, user_id, organization_id, action: str, outcome: str, request_id: str | None = None, details: dict | None = None, project_id=None, target_type: str | None = None, target_id: str | None = None):
+    if organization_id:
+        db.add(AuditEvent(actor_user_id=user_id, organization_id=organization_id, project_id=project_id, action=action, outcome=outcome, request_id=request_id or str(uuid4()), target_type=target_type or action.split(".")[0], target_id=target_id or (str(project_id) if project_id else (str(user_id) if user_id else None)), details=details))
+
+def _organization_id(db: Session, user_id):
+    return db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user_id))
+
+def _access_token(user: User, session_id) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode({"sub": str(user.id), "sid": str(session_id), "ver": user.token_version, "jti": secrets.token_hex(16), "iat": now, "exp": now + timedelta(minutes=settings.access_token_minutes)}, settings.jwt_secret, algorithm="HS256")
+
+def _new_refresh_token(db: Session, user: User, family=None, parent=None, request: Request | None = None):
+    raw = secrets.token_urlsafe(48)
+    record = RefreshToken(user_id=user.id, token_hash=hashlib.sha256(raw.encode()).hexdigest(), token_family=family or uuid4(), parent_token_id=parent.id if parent else None, expires_at=datetime.now(timezone.utc) + timedelta(days=settings.refresh_token_days), user_agent=request.headers.get("user-agent") if request else None, ip_address=request.client.host if request and request.client else None)
+    db.add(record)
+    db.flush()
+    return raw, record
+
+def _rate_limit(key: str, limit: int, window_seconds: int) -> bool:
+    try:
+        client = redis.Redis.from_url(settings.rate_limit_redis_url, decode_responses=True, socket_connect_timeout=0.2, socket_timeout=0.2)
+        bucket = f"sentinelforge:ratelimit:{key}"
+        count = client.incr(bucket)
+        if count == 1:
+            client.expire(bucket, window_seconds)
+        return count <= limit
+    except redis.RedisError:
+        now = datetime.now(timezone.utc)
+        count, expires = _local_rate_limits.get(key, (0, now))
+        if now >= expires:
+            count, expires = 0, now + timedelta(seconds=window_seconds)
+        count += 1
+        _local_rate_limits[key] = (count, expires)
+        return count <= limit
+
+def _revoke_family(db: Session, family, reason: str) -> None:
+    for token in db.scalars(select(RefreshToken).where(RefreshToken.token_family == family, RefreshToken.revoked_at.is_(None))):
+        token.revoked_at = datetime.now(timezone.utc)
+        token.revocation_reason = reason
+
+def current_user(authorization: str | None = Header(default=None), db: Session = Depends(get_db)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Bearer token required")
+    try:
+        payload = jwt.decode(authorization.removeprefix("Bearer ").strip(), settings.jwt_secret, algorithms=["HS256"])
+        user = db.get(User, payload["sub"])
+        session = db.get(RefreshToken, payload["sid"])
+        if not user or not session or session.user_id != user.id or session.revoked_at is not None or session.expires_at <= datetime.now(timezone.utc) or payload.get("ver") != user.token_version:
+            user = None
+    except (jwt.InvalidTokenError, KeyError, ValueError):
+        user = None
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    return user
+
+def _project_access(db: Session, user: User, project_id: str, allowed_roles: set[Role]) -> tuple[Project, str]:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    org_role = db.scalar(select(OrganizationMember.role).where(OrganizationMember.organization_id == project.organization_id, OrganizationMember.user_id == user.id))
+    if org_role == Role.ADMIN.value:
+        return project, Role.ADMIN
+    project_role = db.scalar(select(ProjectMember.role).where(ProjectMember.project_id == project.id, ProjectMember.user_id == user.id))
+    if project_role not in {role.value for role in allowed_roles}:
+        _audit(db, user.id, project.organization_id, "authorization.denied", "rejected", details={"project_id": str(project.id)}, project_id=project.id)
+        db.commit()
+        raise HTTPException(status_code=403, detail="Insufficient project permissions")
+    return project, project_role
+
+def _role_set(*roles: Role) -> set[Role]:
+    return set(roles)
+
+def _slug(value: str) -> str:
+    return "-".join(value.lower().strip().split())
+
+def _require_org_admin(db: Session, user: User, organization_id: str) -> Organization:
+    organization = db.get(Organization, organization_id)
+    if not organization:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    role = db.scalar(select(OrganizationMember.role).where(OrganizationMember.organization_id == organization.id, OrganizationMember.user_id == user.id))
+    if role != Role.ADMIN.value:
+        _audit(db, user.id, organization.id, "authorization.denied", "rejected", details={"organization_id": str(organization.id)})
+        db.commit()
+        raise HTTPException(status_code=403, detail="Organization admin permission required")
+    return organization
 
 @app.get("/health", tags=["system"])
 def health() -> dict:
     return {"status": "ok", "service": "sentinelforge-api", "timestamp": datetime.now(timezone.utc)}
 
+@app.get("/health/live", tags=["system"])
+def liveness() -> dict:
+    return {"status": "alive", "service": "sentinelforge-api", "timestamp": datetime.now(timezone.utc)}
+
+@app.get("/health/ready", tags=["system"])
+def readiness() -> dict:
+    # Dependency probes will be wired to the repositories during Day 1 persistence work.
+    # Keep this explicit so orchestration never mistakes configured URLs for live services.
+    return {
+        "status": "degraded",
+        "service": "sentinelforge-api",
+        "dependencies": {
+            "database": {"status": "not_checked", "configured": bool(settings.database_url)},
+            "valkey": {"status": "not_checked", "configured": bool(settings.valkey_url)},
+            "ollama": {"status": "optional"},
+        },
+        "timestamp": datetime.now(timezone.utc),
+    }
+
+@app.post("/api/v1/auth/register", status_code=201, tags=["auth"])
+def register(payload: Registration, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
+    normalized = payload.email.strip().lower()
+    if db.scalar(select(User).where(User.email_normalized == normalized)):
+        raise HTTPException(status_code=409, detail="An account with these details already exists")
+    organization = Organization(name=payload.organization_name.strip(), slug=f"{secrets.token_hex(8)}")
+    user = User(email=payload.email.strip(), email_normalized=normalized, password_hash=password_hash.hash(payload.password), is_verified=False)
+    db.add_all([organization, user]); db.flush()
+    db.add(OrganizationMember(organization_id=organization.id, user_id=user.id, role=Role.ADMIN))
+    refresh, refresh_record = _new_refresh_token(db, user, request=request)
+    _audit(db, user.id, organization.id, "auth.register", "success", request.headers.get("x-request-id"))
+    db.commit()
+    response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
+    return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
+
+@app.post("/api/v1/auth/login", tags=["auth"])
+def login(credentials: Credentials, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
+    normalized = credentials.email.strip().lower()
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limit(f"login:{client_ip}:{normalized}", settings.login_rate_limit, settings.login_rate_window_seconds):
+        user = db.scalar(select(User).where(User.email_normalized == normalized))
+        if user:
+            _audit(db, user.id, _organization_id(db, user.id), "auth.login.rate_limited", "rejected", request.headers.get("x-request-id"))
+            db.commit()
+        raise HTTPException(status_code=429, detail="Too many login attempts; try again later")
+    user = db.scalar(select(User).where(User.email_normalized == normalized).with_for_update())
+    now = datetime.now(timezone.utc)
+    if user and user.locked_until and user.locked_until > now:
+        _audit(db, user.id, _organization_id(db, user.id), "auth.login.locked", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=429, detail="Account temporarily locked; try again later")
+    if user and not user.is_active:
+        _audit(db, user.id, _organization_id(db, user.id), "auth.login.inactive", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    if not user or not password_hash.verify(credentials.password, user.password_hash):
+        if user:
+            user.failed_login_attempts += 1
+            action = "auth.login.failure"
+            if user.failed_login_attempts >= settings.failed_password_threshold:
+                user.locked_until = now + timedelta(minutes=settings.login_lockout_minutes)
+                action = "auth.login.locked"
+            org_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+            if org_id:
+                _audit(db, user.id, org_id, action, "failure", request.headers.get("x-request-id"))
+                db.commit()
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    refresh, refresh_record = _new_refresh_token(db, user, request=request)
+    user.last_login_at = datetime.now(timezone.utc)
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    _audit(db, user.id, _organization_id(db, user.id), "auth.login.success", "success", request.headers.get("x-request-id"))
+    db.commit()
+    response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
+    return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
+
+@app.post("/api/v1/auth/refresh", tags=["auth"])
+def refresh_access_token(request: Request, response: Response, refresh: str | None = Cookie(default=None, alias="sentinelforge_refresh"), db: Session = Depends(get_db)) -> dict:
+    if not refresh or not _rate_limit(f"refresh:{request.client.host if request.client else 'unknown'}", 30, 3600):
+        raise HTTPException(status_code=401, detail="Valid refresh token required")
+    digest = hashlib.sha256(refresh.encode()).hexdigest()
+    record = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+    now = datetime.now(timezone.utc)
+    if not record:
+        raise HTTPException(status_code=401, detail="Valid refresh token required")
+    if record.revoked_at:
+        _revoke_family(db, record.token_family, "refresh-reuse-detected")
+        user = db.get(User, record.user_id)
+        _audit(db, user.id if user else None, _organization_id(db, user.id) if user else None, "auth.refresh.reuse_detected", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=401, detail="Refresh token reuse detected")
+    if record.expires_at <= now:
+        raise HTTPException(status_code=401, detail="Refresh token expired")
+    user = db.get(User, record.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="User is inactive")
+    record.revoked_at = now
+    record.revocation_reason = "rotated"
+    record.last_used_at = now
+    new_raw, new_record = _new_refresh_token(db, user, family=record.token_family, parent=record, request=request)
+    record.replaced_by_token_id = new_record.id
+    _audit(db, user.id, _organization_id(db, user.id), "auth.refresh.rotated", "success", request.headers.get("x-request-id"))
+    db.commit()
+    response.set_cookie("sentinelforge_refresh", new_raw, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
+    return {"access_token": _access_token(user, new_record.id), "token_type": "bearer"}
+
+@app.get("/api/v1/auth/me", tags=["auth"])
+def me(user: User = Depends(current_user)) -> dict:
+    return {"id": str(user.id), "email": user.email, "is_active": user.is_active}
+
+@app.post("/api/v1/auth/logout", tags=["auth"])
+def logout(response: Response, refresh: str | None = Cookie(default=None, alias="sentinelforge_refresh"), db: Session = Depends(get_db)) -> dict:
+    if refresh:
+        record = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == hashlib.sha256(refresh.encode()).hexdigest()))
+        if record:
+            if record.revoked_at is None:
+                record.revoked_at = datetime.now(timezone.utc)
+                record.revocation_reason = "logout"
+            _audit(db, record.user_id, _organization_id(db, record.user_id), "auth.logout", "success")
+            db.commit()
+    response.delete_cookie("sentinelforge_refresh")
+    return {"status": "logged_out"}
+
+@app.post("/api/v1/auth/logout-all", tags=["auth"])
+def logout_all(response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    for token in db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))):
+        token.revoked_at = datetime.now(timezone.utc)
+        token.revocation_reason = "logout-all"
+    user.token_version += 1
+    _audit(db, user.id, _organization_id(db, user.id), "auth.logout_all", "success")
+    db.commit()
+    response.delete_cookie("sentinelforge_refresh")
+    return {"status": "logged_out_all_sessions"}
+
+@app.get("/api/v1/projects", tags=["projects"])
+def list_projects(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    organization_ids = db.scalars(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id)).all()
+    records = db.scalars(select(Project).where(Project.organization_id.in_(organization_ids)).order_by(Project.created_at.desc())).all()
+    return {"projects": [{"id": str(p.id), "name": p.name, "slug": p.slug, "repository_url": p.repository_url, "organization_id": str(p.organization_id)} for p in records]}
+
+@app.get("/api/v1/organizations/{organization_id}/members", tags=["organizations"])
+def list_organization_members(organization_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    organization = _require_org_admin(db, user, organization_id)
+    members = db.scalars(select(OrganizationMember).where(OrganizationMember.organization_id == organization.id)).all()
+    return {"members": [{"user_id": str(member.user_id), "email": member.user.email, "role": member.role} for member in members]}
+
+@app.post("/api/v1/organizations/{organization_id}/members", status_code=201, tags=["organizations"])
+def add_organization_member(organization_id: str, payload: OrganizationMemberChange, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    organization = _require_org_admin(db, user, organization_id)
+    member_user = db.scalar(select(User).where(User.email_normalized == payload.email.strip().lower()))
+    if not member_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    membership = db.scalar(select(OrganizationMember).where(OrganizationMember.organization_id == organization.id, OrganizationMember.user_id == member_user.id))
+    if membership:
+        membership.role = payload.role.value
+    else:
+        membership = OrganizationMember(organization_id=organization.id, user_id=member_user.id, role=payload.role.value)
+        db.add(membership)
+    _audit(db, user.id, organization.id, "organization.member.updated", "success", details={"member_id": str(member_user.id), "role": payload.role.value})
+    db.commit()
+    return {"organization_id": str(organization.id), "user_id": str(member_user.id), "role": payload.role.value}
+
+@app.post("/api/v1/projects", status_code=201, tags=["projects"])
+def create_project(payload: ProjectCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    if payload.organization_id:
+        organization_id = payload.organization_id
+        is_admin = db.scalar(select(OrganizationMember.id).where(OrganizationMember.organization_id == organization_id, OrganizationMember.user_id == user.id, OrganizationMember.role == Role.ADMIN.value))
+        if not is_admin:
+            _audit(db, user.id, organization_id, "authorization.denied", "rejected", details={"action": "project:create"})
+            db.commit()
+            raise HTTPException(status_code=403, detail="Organization admin permission required")
+    else:
+        organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id, OrganizationMember.role == Role.ADMIN.value))
+    if not organization_id:
+        raise HTTPException(status_code=403, detail="Organization admin permission required")
+    if not db.get(Organization, organization_id):
+        raise HTTPException(status_code=404, detail="Organization not found")
+    project = Project(organization_id=organization_id, name=payload.name.strip(), slug=_slug(payload.name), repository_url=payload.repository_url)
+    db.add(project); db.flush()
+    db.add(ProjectMember(project_id=project.id, user_id=user.id, role=Role.ADMIN))
+    _audit(db, user.id, organization_id, "project.created", "success", details={"project_id": str(project.id)}, project_id=project.id)
+    db.commit()
+    return {"id": str(project.id), "name": project.name, "slug": project.slug, "repository_url": project.repository_url, "organization_id": str(project.organization_id)}
+
+@app.post("/api/v1/projects/{project_id}/members", status_code=201, tags=["projects"])
+def add_project_member(project_id: str, payload: MemberAdd, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, {Role.ADMIN})
+    member = db.scalar(select(User).where(User.email_normalized == payload.email.strip().lower()))
+    if not member:
+        raise HTTPException(status_code=404, detail="User not found")
+    if not db.scalar(select(OrganizationMember.id).where(OrganizationMember.organization_id == project.organization_id, OrganizationMember.user_id == member.id)):
+        raise HTTPException(status_code=400, detail="User must belong to the organization before project membership can be granted")
+    existing = db.scalar(select(ProjectMember).where(ProjectMember.project_id == project.id, ProjectMember.user_id == member.id))
+    if existing:
+        existing.role = payload.role.value
+    else:
+        db.add(ProjectMember(project_id=project.id, user_id=member.id, role=payload.role.value))
+    _audit(db, user.id, project.organization_id, "project.member.updated", "success", details={"project_id": str(project.id), "member_id": str(member.id), "role": payload.role.value}, project_id=project.id)
+    db.commit()
+    return {"project_id": str(project.id), "user_id": str(member.id), "role": payload.role.value}
+
+@app.get("/api/v1/projects/{project_id}/audit", tags=["projects"])
+def project_audit(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, {Role.ADMIN, Role.REVIEWER})
+    events = db.scalars(select(AuditEvent).where(AuditEvent.project_id == project.id).order_by(AuditEvent.created_at.desc())).all()
+    return {"events": [{"id": str(event.id), "action": event.action, "outcome": event.outcome, "actor_user_id": str(event.actor_user_id) if event.actor_user_id else None, "created_at": event.created_at} for event in events]}
+
+@app.post("/api/v1/projects/{project_id}/telemetry/{event_type}", status_code=201, tags=["telemetry"])
+def ingest_telemetry(project_id: str, event_type: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
+    if event_type not in {"logs", "metrics", "business"}:
+        raise HTTPException(status_code=400, detail="Unsupported telemetry event type")
+    if payload.service_id:
+        service = db.get(Service, payload.service_id)
+        if not service or str(service.project_id) != str(project.id):
+            raise HTTPException(status_code=400, detail="Source service does not belong to this project")
+    event = TelemetryEvent(project_id=project.id, service_id=payload.service_id, event_type=event_type, severity=payload.severity, deduplication_key=payload.deduplication_key, correlation_id=payload.correlation_id, payload=payload.payload, occurred_at=payload.occurred_at or datetime.now(timezone.utc))
+    db.add(event)
+    try:
+        db.flush()
+    except IntegrityError as error:
+        db.rollback()
+        if "uq_telemetry_dedup" in str(error):
+            raise HTTPException(status_code=409, detail="Duplicate telemetry event")
+        raise
+    incident_id = None
+    if payload.severity.lower() in {"error", "critical", "fatal"}:
+        incident = db.scalar(select(Incident).where(Incident.project_id == project.id, Incident.fingerprint == payload.deduplication_key).with_for_update())
+        if incident:
+            incident.last_seen_at = event.occurred_at
+            if incident.status == "resolved":
+                incident.status = "reopened"
+            db.add(IncidentEvent(incident_id=incident.id, event_type="telemetry_seen", actor_user_id=user.id, details={"event_id": str(event.id)}))
+        else:
+            message = payload.payload.get("message") or f"{event_type} failure detected"
+            incident = Incident(project_id=project.id, service_id=payload.service_id, title=str(message)[:255], severity=payload.severity, fingerprint=payload.deduplication_key, first_seen_at=event.occurred_at, last_seen_at=event.occurred_at)
+            db.add(incident)
+            db.flush()
+            db.add(IncidentEvent(incident_id=incident.id, event_type="created_from_telemetry", actor_user_id=user.id, details={"event_id": str(event.id)}))
+        incident_id = str(incident.id)
+        _audit(db, user.id, project.organization_id, "incident.created_from_telemetry", "success", details={"incident_id": incident_id, "event_id": str(event.id)}, project_id=project.id, target_type="incident", target_id=incident_id)
+    _audit(db, user.id, project.organization_id, "telemetry.ingested", "success", details={"event_type": event_type, "event_id": str(event.id)}, project_id=project.id, target_type="telemetry_event", target_id=str(event.id))
+    db.commit()
+    return {"event_id": str(event.id), "project_id": str(project.id), "source_service": payload.service_id, "event_type": event_type, "occurred_at": event.occurred_at, "severity": event.severity, "payload": event.payload, "correlation_id": event.correlation_id, "deduplication_key": event.deduplication_key, "incident_id": incident_id}
+
+@app.post("/api/v1/projects/{project_id}/events/logs", status_code=201, tags=["telemetry"])
+def ingest_logs(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "logs", payload, user, db)
+
+@app.post("/api/v1/projects/{project_id}/events/metrics", status_code=201, tags=["telemetry"])
+def ingest_metrics(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "metrics", payload, user, db)
+
+@app.post("/api/v1/projects/{project_id}/events/business", status_code=201, tags=["telemetry"])
+def ingest_business_events(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "business", payload, user, db)
+
+@app.post("/api/v1/projects/{project_id}/incidents", status_code=201, tags=["incidents"])
+def create_incident(project_id: str, payload: IncidentCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
+    incident = db.scalar(select(Incident).where(Incident.project_id == project.id, Incident.fingerprint == payload.fingerprint).with_for_update())
+    deduplicated = incident is not None
+    if incident:
+        incident.last_seen_at = datetime.now(timezone.utc)
+        if incident.status == "resolved":
+            incident.status = "reopened"
+        incident.severity = payload.severity
+        db.add(IncidentEvent(incident_id=incident.id, event_type="deduplicated", actor_user_id=user.id, details={"source": "api"}))
+        action = "incident.deduplicated"
+    else:
+        incident = Incident(project_id=project.id, service_id=payload.service_id, title=payload.title, severity=payload.severity, fingerprint=payload.fingerprint)
+        db.add(incident)
+        db.flush()
+        db.add(IncidentEvent(incident_id=incident.id, event_type="created", actor_user_id=user.id, details={"source": "api"}))
+        action = "incident.created"
+    _audit(db, user.id, project.organization_id, action, "success", details={"incident_id": str(incident.id), "deduplicated": deduplicated}, project_id=project.id, target_type="incident", target_id=str(incident.id))
+    db.commit()
+    return {"id": str(incident.id), "project_id": str(project.id), "status": incident.status, "severity": incident.severity, "title": incident.title, "deduplicated": deduplicated}
+
+@app.get("/api/v1/projects/{project_id}/incidents", tags=["incidents"])
+def list_incidents(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    incidents = db.scalars(select(Incident).where(Incident.project_id == project.id).order_by(Incident.created_at.desc())).all()
+    return {"incidents": [{"id": str(i.id), "title": i.title, "severity": i.severity, "status": i.status, "fingerprint": i.fingerprint} for i in incidents]}
+
+@app.get("/api/v1/incidents/{incident_id}", tags=["incidents"])
+def get_incident(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident = db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    _project_access(db, user, str(incident.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    events = db.scalars(select(IncidentEvent).where(IncidentEvent.incident_id == incident.id).order_by(IncidentEvent.created_at.asc())).all()
+    return {"id": str(incident.id), "project_id": str(incident.project_id), "title": incident.title, "severity": incident.severity, "status": incident.status, "fingerprint": incident.fingerprint, "first_seen_at": incident.first_seen_at, "last_seen_at": incident.last_seen_at, "events": [{"id": str(event.id), "event_type": event.event_type, "created_at": event.created_at, "details": event.details} for event in events]}
+
+@app.patch("/api/v1/incidents/{incident_id}/status", tags=["incidents"])
+def update_incident_status(incident_id: str, payload: IncidentStatusChange, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident = db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    project, _ = _project_access(db, user, str(incident.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
+    incident.status = payload.status
+    incident.updated_at = datetime.now(timezone.utc)
+    db.add(IncidentEvent(incident_id=incident.id, event_type="status_changed", actor_user_id=user.id, details={"status": payload.status}))
+    _audit(db, user.id, project.organization_id, "incident.status_updated", "success", details={"incident_id": str(incident.id), "status": payload.status}, project_id=project.id)
+    db.commit()
+    return {"id": str(incident.id), "status": incident.status}
+
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
-    return {"environment": settings.app_env, "api_version": app.version, "model": settings.ollama_model, "dependencies": {"database": "configured", "valkey": "configured", "ollama": "optional"}}
+    return {"environment": settings.app_env, "api_version": app.version, "model": settings.ollama_model, "dependencies": {"database": "configured", "valkey": "configured", "ollama": "optional"}, "security": {"in_memory_auth": False, "in_memory_projects": True, "production_ready": False}}
 
 @app.get("/api/v1/model/status", tags=["system"])
 async def model_status() -> dict:

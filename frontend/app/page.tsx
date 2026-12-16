@@ -1,86 +1,76 @@
-const cards = [
-  [
-    "Platform status",
-    "Foundation online",
-    "Ready for project registration",
-  ],
-  [
-    "Incidents",
-    "0 active",
-    "Telemetry pipeline not connected yet",
-  ],
-  [
-    "AI runtime",
-    "Local model gateway",
-    "Ollama is optional during setup",
-  ],
-];
+"use client";
+
+import { FormEvent, useEffect, useState } from "react";
+
+const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
+type Project = { id: string; name: string; organization_id: string };
+type Incident = { id: string; title: string; severity: string; status: string; fingerprint: string };
+
+async function request(path: string, options: RequestInit = {}) {
+  const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.detail ?? `Request failed (${response.status})`);
+  return body;
+}
 
 export default function Home() {
-  return (
-    <main className="shell">
-      {/* Header */}
-      <header className="topbar">
-        <div>
-          <span className="eyebrow">SENTINELFORGE AI</span>
-          <h1>Engineering reliability, with evidence.</h1>
-        </div>
+  const [email, setEmail] = useState("test@gmail.com");
+  const [password, setPassword] = useState("CorrectHorseBattery12!");
+  const [organization, setOrganization] = useState("SentinelForge Team");
+  const [token, setToken] = useState("");
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [project, setProject] = useState<Project | null>(null);
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
-        <span className="badge">DAY 1 FOUNDATION</span>
-      </header>
+  async function loadProjects(accessToken = token) {
+    const result = await request("/projects", { headers: { Authorization: `Bearer ${accessToken}` } });
+    setProjects(result.projects);
+    if (!project && result.projects[0]) setProject(result.projects[0]);
+  }
+  async function loadIncidents(selected = project) {
+    if (!selected) return;
+    const result = await request(`/projects/${selected.id}/incidents`, { headers: authHeaders });
+    setIncidents(result.incidents);
+  }
+  useEffect(() => { if (project && token) loadIncidents(project).catch((error) => setMessage(error.message)); }, [project, token]);
+  useEffect(() => { request("/auth/refresh", { method: "POST" }).then((result) => { setToken(result.access_token); return loadProjects(result.access_token); }).catch(() => undefined); }, []);
 
-      {/* Hero Section */}
-      <section className="hero">
-        <div>
-          <p className="eyebrow">CONTROL PLANE</p>
+  async function authenticate(path: string, event: FormEvent) {
+    event.preventDefault(); setBusy(true); setMessage("");
+    try {
+      const result = await request(path, { method: "POST", body: JSON.stringify(path.endsWith("register") ? { email, password, organization_name: organization } : { email, password }) });
+      setToken(result.access_token); await loadProjects(result.access_token); setMessage("Authenticated successfully.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Authentication failed"); }
+    finally { setBusy(false); }
+  }
+  async function createProject(event: FormEvent) {
+    event.preventDefault(); setBusy(true);
+    try { const created = await request("/projects", { method: "POST", headers: authHeaders, body: JSON.stringify({ name: "Demo Commerce" }) }); setProjects((items) => [created, ...items]); setProject(created); setMessage("Project created."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Project creation failed"); }
+    finally { setBusy(false); }
+  }
+  async function triggerIncident() {
+    if (!project) return; setBusy(true);
+    try { await request(`/projects/${project.id}/events/logs`, { method: "POST", headers: authHeaders, body: JSON.stringify({ severity: "error", deduplication_key: `checkout-db-${Date.now()}`, correlation_id: `demo-${Date.now()}`, payload: { message: "Database connection pool exhausted", source: "demo-commerce" } }) }); await loadIncidents(); setMessage("Failure telemetry ingested and incident refreshed."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Telemetry ingestion failed"); }
+    finally { setBusy(false); }
+  }
+  async function updateIncident(id: string, status: string) {
+    try { await request(`/incidents/${id}/status`, { method: "PATCH", headers: authHeaders, body: JSON.stringify({ status }) }); await loadIncidents(); setMessage(`Incident marked ${status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Incident update failed"); }
+  }
 
-          <h2>Welcome to your reliability workspace.</h2>
-
-          <p className="muted light">
-            The local platform foundation is ready. Incidents, code
-            intelligence, evaluations, approvals, and replay workflows
-            will land here.
-          </p>
-
-          <button>Register a project</button>
-        </div>
-
-        <div className="hero-mark">
-          <span>SF</span>
-        </div>
-      </section>
-
-      {/* Platform Status Cards */}
-      <section className="grid">
-        {cards.map(([title, value, detail]) => (
-          <article className="card" key={title}>
-            <p className="label">{title}</p>
-            <strong>{value}</strong>
-            <p className="muted">{detail}</p>
-          </article>
-        ))}
-      </section>
-
-      {/* Foundation Checklist */}
-      <section className="card checklist">
-        <div>
-          <p className="eyebrow">NEXT UP</p>
-          <h3>Day 1 foundation checklist</h3>
-        </div>
-
-        <ul>
-          <li className="done">Frontend shell created</li>
-          <li className="done">Backend health API available</li>
-          <li className="done">Local service configuration defined</li>
-          <li>Project registration and authentication</li>
-          <li>Demo application telemetry</li>
-        </ul>
-      </section>
-
-      {/* Footer */}
-      <footer>
-        SentinelForge AI <span>•</span> Local development mode
-      </footer>
-    </main>
-  );
+  return <main className="shell">
+    <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 2 CONTROL PLANE</span></header>
+    <section className="hero"><div><p className="eyebrow">INDUSTRY-TRACK MVP</p><h2>Detect, investigate, and recover with evidence.</h2><p className="muted light">A connected control plane for projects, telemetry, incidents, approvals, and audit history.</p></div><div className="hero-mark"><span>SF</span></div></section>
+    {!token ? <section className="card auth-card"><p className="eyebrow">SECURE ACCESS</p><h3>Start a workspace session</h3><form onSubmit={(event) => authenticate("/auth/login", event)}><input aria-label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" type="email" required /><input aria-label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" required /><input aria-label="Organization" value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="Organization (registration only)" /><div className="actions"><button disabled={busy}>Log in</button><button type="button" disabled={busy} onClick={(event) => authenticate("/auth/register", event as unknown as FormEvent)}>Register</button></div></form></section> : <>
+      <section className="grid"><article className="card"><p className="label">Projects</p><strong>{projects.length}</strong><p className="muted">PostgreSQL-backed workspaces</p></article><article className="card"><p className="label">Incidents</p><strong>{incidents.length}</strong><p className="muted">Current project incidents</p></article><article className="card"><p className="label">Security</p><strong>RBAC</strong><p className="muted">Audited project access</p></article></section>
+      <section className="card workspace"><div><p className="eyebrow">PROJECT WORKSPACE</p><h3>{project?.name ?? "No project selected"}</h3><select aria-label="Project" value={project?.id ?? ""} onChange={(e) => setProject(projects.find((item) => item.id === e.target.value) ?? null)}><option value="">Select project</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div><div className="actions"><button onClick={createProject} disabled={busy}>Create project</button><button onClick={triggerIncident} disabled={busy || !project}>Trigger demo incident</button></div></section>
+      <section className="card"><div className="section-head"><div><p className="eyebrow">INCIDENTS</p><h3>Operational signal</h3></div><span className="badge">LIVE API</span></div>{incidents.length === 0 ? <p className="muted">No incidents for this project yet. Trigger the demo failure to exercise telemetry and deduplication.</p> : <div className="incident-list">{incidents.map((incident) => <div className="incident" key={incident.id}><div><strong>{incident.title}</strong><p className="muted">{incident.severity} · {incident.status}</p></div><select aria-label={`Status for ${incident.title}`} value={incident.status} onChange={(e) => updateIncident(incident.id, e.target.value)}><option>open</option><option>investigating</option><option>resolved</option><option>reopened</option></select></div>)}</div>}</section>
+    </>}
+    {message && <p className="notice">{message}</p>}<footer>SentinelForge AI <span>•</span> Local development mode</footer>
+  </main>;
 }

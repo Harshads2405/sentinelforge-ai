@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .env
 .venv/
+cookies*.txt
+login.json
+frontend/tsconfig.tsbuildinfo

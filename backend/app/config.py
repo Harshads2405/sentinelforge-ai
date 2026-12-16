@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -10,7 +11,24 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:7b"
     frontend_origin: str = "http://localhost:3000"
+    jwt_secret: str | None = None
+    access_token_minutes: int = 15
+    refresh_token_days: int = 7
+    login_rate_limit: int = 20
+    login_rate_window_seconds: int = 60
+    failed_password_threshold: int = 5
+    login_lockout_minutes: int = 15
+    rate_limit_redis_url: str = "redis://localhost:6379/0"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @model_validator(mode="after")
+    def validate_security_settings(self):
+        if self.app_env.strip().lower() == "production":
+            if not self.jwt_secret or len(self.jwt_secret) < 32:
+                raise ValueError("JWT_SECRET must be set to at least 32 characters in production")
+        elif not self.jwt_secret:
+            raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
+        return self
 
 @lru_cache
 def get_settings() -> Settings:
