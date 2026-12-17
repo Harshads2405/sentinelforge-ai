@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
+    evidence_retention_days: int = 90
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")
