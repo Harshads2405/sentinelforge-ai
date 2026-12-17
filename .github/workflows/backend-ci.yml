@@ -37,6 +37,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: pip install pip-audit bandit
       - run: alembic upgrade head
+      - run: alembic check
       - run: python -m pytest -q tests
       - run: pip-audit -r requirements.txt
       - run: bandit -r app -ll

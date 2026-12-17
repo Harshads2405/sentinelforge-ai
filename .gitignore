@@ -7,3 +7,4 @@ __pycache__/
 cookies*.txt
 login.json
 frontend/tsconfig.tsbuildinfo
+backups/
