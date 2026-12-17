@@ -231,3 +231,47 @@ class InvestigationAssignment(Timestamped, Base):
     project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
     assignee_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="assigned", nullable=False)
+
+
+class Repository(Timestamped, Base):
+    __tablename__ = "repositories"
+    __table_args__ = (UniqueConstraint("project_id", "url", name="uq_repository_project_url"), Index("ix_repositories_project", "project_id"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    connected_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    provider: Mapped[str] = mapped_column(String(40), default="git", nullable=False)
+    default_branch: Mapped[str] = mapped_column(String(255), default="main", nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="connected", nullable=False)
+    last_commit_sha: Mapped[str | None] = mapped_column(String(80))
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RepositorySnapshot(Timestamped, Base):
+    __tablename__ = "repository_snapshots"
+    __table_args__ = (Index("ix_repository_snapshots_repo_created", "repository_id", "created_at"),)
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    repository_id: Mapped[UUID] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    commit_sha: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="requested", nullable=False)
+    snapshot_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
+
+
+class RemediationPlan(Timestamped, Base):
+    __tablename__ = "remediation_plans"
+    __table_args__ = (Index("ix_remediation_incident_created", "incident_id", "created_at"), Index("ix_remediation_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    repository_id: Mapped[UUID | None] = mapped_column(ForeignKey("repositories.id", ondelete="SET NULL"))
+    created_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False)
+    risk: Mapped[str] = mapped_column(String(30), default="medium", nullable=False)
+    test_strategy: Mapped[str] = mapped_column(Text, nullable=False)
+    rollback_strategy: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(nullable=False)
+    evidence_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)

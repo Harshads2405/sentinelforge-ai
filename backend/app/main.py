@@ -18,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -152,6 +152,24 @@ class InvestigationNoteCreate(BaseModel):
 class AssignmentChange(BaseModel):
     assignee_user_id: str
     status: str = Field(default="assigned", pattern="^(assigned|in_progress|complete)$")
+
+class RepositoryCreate(BaseModel):
+    url: str = Field(min_length=5, max_length=2048)
+    provider: str = Field(default="git", max_length=40)
+    default_branch: str = Field(default="main", max_length=255)
+
+class RemediationPlanCreate(BaseModel):
+    title: str = Field(min_length=3, max_length=255)
+    summary: str = Field(min_length=3, max_length=20000)
+    repository_id: str | None = None
+    risk: str = Field(default="medium", pattern="^(low|medium|high|critical)$")
+    test_strategy: str = Field(min_length=3, max_length=10000)
+    rollback_strategy: str = Field(min_length=3, max_length=10000)
+    confidence: float = Field(ge=0, le=1)
+    evidence_ids: list[str] = Field(default_factory=list, max_length=100)
+
+class RemediationStatusChange(BaseModel):
+    status: str = Field(pattern="^(draft|review|approved|rejected|superseded)$")
 
 def _audit(db: Session, user_id, organization_id, action: str, outcome: str, request_id: str | None = None, details: dict | None = None, project_id=None, target_type: str | None = None, target_id: str | None = None):
     if organization_id:
@@ -717,6 +735,77 @@ def assign_investigation(incident_id: str, payload: AssignmentChange, user: User
     _audit(db, user.id, project.organization_id, "investigation.assignment.updated", "success", details={"assignment_id": str(assignment.id), "assignee_user_id": str(assignee.id), "status": payload.status}, project_id=project.id, target_type="assignment", target_id=str(assignment.id))
     db.commit()
     return {"id": str(assignment.id), "incident_id": str(incident.id), "assignee_user_id": str(assignee.id), "status": assignment.status}
+
+@app.post("/api/v1/projects/{project_id}/repositories", status_code=201, tags=["repositories"])
+def connect_repository(project_id: str, payload: RepositoryCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN))
+    if db.scalar(select(Repository).where(Repository.project_id == project.id, Repository.url == payload.url.strip())):
+        raise HTTPException(status_code=409, detail="Repository is already connected to this project")
+    repository = Repository(project_id=project.id, connected_by_user_id=user.id, url=payload.url.strip(), provider=payload.provider.strip().lower(), default_branch=payload.default_branch.strip())
+    db.add(repository); db.flush()
+    _audit(db, user.id, project.organization_id, "repository.connected", "success", details={"repository_id": str(repository.id), "url": repository.url}, project_id=project.id, target_type="repository", target_id=str(repository.id))
+    db.commit()
+    return {"id": str(repository.id), "project_id": str(project.id), "url": repository.url, "provider": repository.provider, "default_branch": repository.default_branch, "status": repository.status}
+
+@app.get("/api/v1/projects/{project_id}/repositories", tags=["repositories"])
+def list_repositories(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    repositories = db.scalars(select(Repository).where(Repository.project_id == project.id).order_by(Repository.created_at.desc())).all()
+    return {"repositories": [{"id": str(item.id), "url": item.url, "provider": item.provider, "default_branch": item.default_branch, "status": item.status, "last_commit_sha": item.last_commit_sha, "last_synced_at": item.last_synced_at} for item in repositories]}
+
+@app.post("/api/v1/repositories/{repository_id}/sync", status_code=202, tags=["repositories"])
+def request_repository_sync(repository_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    repository = db.get(Repository, repository_id)
+    if not repository:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER))
+    repository.status = "sync_requested"
+    snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="pending", status="requested", snapshot_metadata={"source": "controlled_sync"})
+    db.add(snapshot); db.flush()
+    _audit(db, user.id, project.organization_id, "repository.sync.requested", "success", details={"repository_id": str(repository.id), "snapshot_id": str(snapshot.id)}, project_id=project.id, target_type="repository_snapshot", target_id=str(snapshot.id))
+    db.commit()
+    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status}
+
+@app.get("/api/v1/incidents/{incident_id}/repository-context", tags=["repositories"])
+def incident_repository_context(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    repositories = db.scalars(select(Repository).where(Repository.project_id == project.id)).all()
+    return {"incident_id": str(incident.id), "repositories": [{"id": str(item.id), "url": item.url, "status": item.status, "last_commit_sha": item.last_commit_sha} for item in repositories], "candidates": []}
+
+@app.post("/api/v1/incidents/{incident_id}/remediation-plans", status_code=201, tags=["remediation"])
+def create_remediation_plan(incident_id: str, payload: RemediationPlanCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER))
+    repository = db.get(Repository, payload.repository_id) if payload.repository_id else None
+    if repository and repository.project_id != project.id:
+        raise HTTPException(status_code=400, detail="Repository does not belong to this project")
+    if payload.evidence_ids:
+        valid = set(str(item.id) for item in db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id, EvidenceItem.id.in_(payload.evidence_ids))).all())
+        if not set(payload.evidence_ids).issubset(valid):
+            raise HTTPException(status_code=400, detail="Every evidence ID must belong to this incident")
+    plan = RemediationPlan(project_id=project.id, incident_id=incident.id, repository_id=repository.id if repository else None, created_by_user_id=user.id, title=payload.title.strip(), summary=payload.summary.strip(), risk=payload.risk, test_strategy=payload.test_strategy.strip(), rollback_strategy=payload.rollback_strategy.strip(), confidence=payload.confidence, evidence_ids=payload.evidence_ids)
+    db.add(plan); db.flush()
+    _audit(db, user.id, project.organization_id, "remediation.plan.created", "success", details={"plan_id": str(plan.id), "incident_id": str(incident.id)}, project_id=project.id, target_type="remediation_plan", target_id=str(plan.id))
+    db.commit()
+    return {"id": str(plan.id), "incident_id": str(plan.incident_id), "status": plan.status, "title": plan.title, "confidence": plan.confidence}
+
+@app.get("/api/v1/incidents/{incident_id}/remediation-plans", tags=["remediation"])
+def list_remediation_plans(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    plans = db.scalars(select(RemediationPlan).where(RemediationPlan.incident_id == incident.id).order_by(RemediationPlan.created_at.desc())).all()
+    return {"plans": [{"id": str(plan.id), "title": plan.title, "summary": plan.summary, "status": plan.status, "risk": plan.risk, "confidence": plan.confidence, "created_at": plan.created_at} for plan in plans]}
+
+@app.patch("/api/v1/remediation-plans/{plan_id}/status", tags=["remediation"])
+def update_remediation_status(plan_id: str, payload: RemediationStatusChange, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    plan = db.get(RemediationPlan, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="Remediation plan not found")
+    project, role = _project_access(db, user, str(plan.project_id), _role_set(Role.ADMIN, Role.REVIEWER))
+    if payload.status == "approved" and role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Only administrators can approve remediation plans")
+    plan.status = payload.status
+    _audit(db, user.id, project.organization_id, "remediation.plan.status_updated", "success", details={"plan_id": str(plan.id), "status": payload.status}, project_id=project.id, target_type="remediation_plan", target_id=str(plan.id))
+    db.commit()
+    return {"id": str(plan.id), "status": plan.status}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
