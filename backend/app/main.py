@@ -9,7 +9,7 @@ from uuid import uuid4
 import httpx
 import jwt
 import redis
-from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
@@ -644,7 +644,7 @@ def update_incident_status(incident_id: str, payload: IncidentStatusChange, user
     return {"id": str(incident.id), "status": incident.status}
 
 @app.get("/api/v1/incidents/{incident_id}/timeline", tags=["investigation"])
-def incident_timeline(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def incident_timeline(incident_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     entries = db.scalars(select(TimelineEntry).where(TimelineEntry.incident_id == incident.id).order_by(TimelineEntry.occurred_at.asc(), TimelineEntry.created_at.asc())).all()
     result = [{"id": str(item.id), "event_type": item.event_type, "source": item.source, "source_id": item.source_id, "summary": item.summary, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at} for item in entries]
@@ -653,13 +653,14 @@ def incident_timeline(incident_id: str, user: User = Depends(current_user), db: 
     for item in db.scalars(select(TelemetryEvent).where(TelemetryEvent.project_id == project.id, TelemetryEvent.deduplication_key == incident.fingerprint)).all():
         result.append({"id": str(item.id), "event_type": item.event_type, "source": "telemetry", "source_id": str(item.id), "summary": {"severity": item.severity, "payload": _redact_evidence(item.payload)}, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at})
     result.sort(key=lambda item: (item["occurred_at"], item["created_at"], item["id"]))
-    return {"entries": result}
+    return {"entries": result[offset:offset + limit], "limit": limit, "offset": offset, "total": len(result)}
 
 @app.get("/api/v1/incidents/{incident_id}/evidence", tags=["investigation"])
-def incident_evidence(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def incident_evidence(incident_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     items = db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id).order_by(EvidenceItem.occurred_at.asc())).all()
-    return {"evidence": [{"id": str(item.id), "source_type": item.source_type, "source_reference": item.source_reference, "content_hash": item.content_hash, "content": item.content, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "collected_at": item.collected_at, "retention_state": item.retention_state} for item in items]}
+    result = [{"id": str(item.id), "source_type": item.source_type, "source_reference": item.source_reference, "content_hash": item.content_hash, "content": item.content, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "collected_at": item.collected_at, "retention_state": item.retention_state} for item in items]
+    return {"evidence": result[offset:offset + limit], "limit": limit, "offset": offset, "total": len(result)}
 
 @app.post("/api/v1/incidents/{incident_id}/evidence", status_code=201, tags=["investigation"])
 def add_incident_evidence(incident_id: str, payload: EvidenceCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
@@ -687,10 +688,11 @@ def add_investigation_note(incident_id: str, payload: InvestigationNoteCreate, u
     return {"id": str(note.id), "body": note.body, "author_user_id": str(user.id), "created_at": note.created_at}
 
 @app.get("/api/v1/incidents/{incident_id}/notes", tags=["investigation"])
-def list_investigation_notes(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def list_investigation_notes(incident_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     notes = db.scalars(select(InvestigationNote).where(InvestigationNote.incident_id == incident.id).order_by(InvestigationNote.created_at.asc())).all()
-    return {"notes": [{"id": str(note.id), "body": note.body, "author_user_id": str(note.author_user_id), "version": note.version, "created_at": note.created_at} for note in notes]}
+    result = [{"id": str(note.id), "body": note.body, "author_user_id": str(note.author_user_id), "version": note.version, "created_at": note.created_at} for note in notes]
+    return {"notes": result[offset:offset + limit], "limit": limit, "offset": offset, "total": len(result)}
 
 @app.patch("/api/v1/incidents/{incident_id}/assignment", tags=["investigation"])
 def assign_investigation(incident_id: str, payload: AssignmentChange, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
