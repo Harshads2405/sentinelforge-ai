@@ -63,6 +63,73 @@ def test_evidence_redaction_removes_credentials():
 
 
 @pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    admin_email = f"investigation-admin-{uuid4().hex[:8]}@example.com"
+    reviewer_email = f"investigation-reviewer-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    admin_client, reviewer_client = TestClient(main.app), TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    try:
+        admin_response = admin_client.post("/api/v1/auth/register", json={"email": admin_email, "password": password, "organization_name": "Investigation Org"})
+        reviewer_response = reviewer_client.post("/api/v1/auth/register", json={"email": reviewer_email, "password": password, "organization_name": "Reviewer Org"})
+        assert admin_response.status_code == 201 and reviewer_response.status_code == 201
+        admin_headers = {"Authorization": f"Bearer {admin_response.json()['access_token']}"}
+        reviewer_headers = {"Authorization": f"Bearer {reviewer_response.json()['access_token']}"}
+        with SessionLocal() as db:
+            admin_user = db.scalar(select(User).where(User.email_normalized == admin_email))
+            reviewer_user = db.scalar(select(User).where(User.email_normalized == reviewer_email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == admin_user.id))
+            reviewer_id = str(reviewer_user.id)
+        assert admin_client.post(f"/api/v1/organizations/{organization_id}/members", headers=admin_headers, json={"email": reviewer_email, "role": "reviewer"}).status_code == 201
+        project_response = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "Investigation Project", "organization_id": str(organization_id)})
+        hidden_response = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "Hidden Investigation Project", "organization_id": str(organization_id)})
+        assert project_response.status_code == 201 and hidden_response.status_code == 201
+        project_id, hidden_project_id = project_response.json()["id"], hidden_response.json()["id"]
+        project_ids.extend([project_id, hidden_project_id])
+        assert admin_client.post(f"/api/v1/projects/{project_id}/members", headers=admin_headers, json={"email": reviewer_email, "role": "reviewer"}).status_code == 201
+        incident_response = admin_client.post(f"/api/v1/projects/{project_id}/incidents", headers=admin_headers, json={"title": "Investigation failure", "fingerprint": f"investigation-{uuid4().hex}"})
+        assert incident_response.status_code == 201
+        incident_id = incident_response.json()["id"]
+        evidence_payload = {"source_type": "manual", "source_reference": "trace-001", "content": {"message": "failure", "token": "do-not-store"}, "correlation_id": "corr-001"}
+        evidence_response = admin_client.post(f"/api/v1/incidents/{incident_id}/evidence", headers=admin_headers, json=evidence_payload)
+        assert evidence_response.status_code == 201 and evidence_response.json()["deduplicated"] is False
+        duplicate_response = admin_client.post(f"/api/v1/incidents/{incident_id}/evidence", headers=admin_headers, json=evidence_payload)
+        assert duplicate_response.status_code == 201 and duplicate_response.json()["deduplicated"] is True
+        evidence_list = reviewer_client.get(f"/api/v1/incidents/{incident_id}/evidence?limit=1&offset=0", headers=reviewer_headers)
+        assert evidence_list.status_code == 200 and evidence_list.json()["total"] == 1 and evidence_list.json()["evidence"][0]["content"]["token"] == "[REDACTED]"
+        assert reviewer_client.post(f"/api/v1/incidents/{incident_id}/notes", headers=reviewer_headers, json={"body": "Reviewed trace evidence"}).status_code == 201
+        notes = reviewer_client.get(f"/api/v1/incidents/{incident_id}/notes", headers=reviewer_headers)
+        assert notes.status_code == 200 and notes.json()["total"] == 1
+        assignment = admin_client.patch(f"/api/v1/incidents/{incident_id}/assignment", headers=admin_headers, json={"assignee_user_id": reviewer_id, "status": "assigned"})
+        assert assignment.status_code == 200 and assignment.json()["assignee_user_id"] == reviewer_id
+        timeline = reviewer_client.get(f"/api/v1/incidents/{incident_id}/timeline?limit=1", headers=reviewer_headers)
+        assert timeline.status_code == 200 and timeline.json()["total"] >= 1 and len(timeline.json()["entries"]) == 1
+        hidden_incident = admin_client.post(f"/api/v1/projects/{hidden_project_id}/incidents", headers=admin_headers, json={"title": "Hidden failure", "fingerprint": f"hidden-{uuid4().hex}"})
+        assert hidden_incident.status_code == 201
+        assert reviewer_client.get(f"/api/v1/incidents/{hidden_incident.json()['id']}/evidence", headers=reviewer_headers).status_code == 403
+        assert reviewer_client.patch(f"/api/v1/incidents/{incident_id}/assignment", headers=reviewer_headers, json={"assignee_user_id": reviewer_id}).status_code == 403
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert {"investigation.evidence.created", "investigation.note.created", "investigation.assignment.updated"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            users = db.scalars(select(User).where(User.email_normalized.in_([admin_email, reviewer_email]))).all()
+            org_ids = {membership.organization_id for user in users for membership in user.memberships}
+            for org_id in org_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == org_id))
+            db.execute(delete(Project).where(Project.id.in_(project_ids)))
+            for user in users:
+                db.delete(user)
+            for org_id in org_ids:
+                organization = db.get(Organization, org_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"

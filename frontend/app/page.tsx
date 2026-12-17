@@ -5,6 +5,9 @@ import { FormEvent, useEffect, useState } from "react";
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000/api/v1";
 type Project = { id: string; name: string; organization_id: string };
 type Incident = { id: string; title: string; severity: string; status: string; fingerprint: string };
+type Evidence = { id: string; source_type: string; source_reference: string; content_hash: string; content: Record<string, unknown>; occurred_at: string };
+type TimelineEntry = { id: string; event_type: string; source: string; summary: Record<string, unknown>; occurred_at: string };
+type Note = { id: string; body: string; author_user_id: string; created_at: string };
 
 async function request(path: string, options: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
@@ -22,6 +25,11 @@ export default function Home() {
   const [project, setProject] = useState<Project | null>(null);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [message, setMessage] = useState("");
+  const [evidence, setEvidence] = useState<Evidence[]>([]);
+  const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
+  const [notes, setNotes] = useState<Note[]>([]);
+  const [noteBody, setNoteBody] = useState("");
+  const [investigatedIncidentId, setInvestigatedIncidentId] = useState("");
   const [busy, setBusy] = useState(false);
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -34,6 +42,15 @@ export default function Home() {
     if (!selected) return;
     const result = await request(`/projects/${selected.id}/incidents`, { headers: authHeaders });
     setIncidents(result.incidents);
+  }
+  async function loadInvestigation(incidentId: string) {
+    setInvestigatedIncidentId(incidentId);
+    const [evidenceResult, timelineResult, notesResult] = await Promise.all([
+      request(`/incidents/${incidentId}/evidence`, { headers: authHeaders }),
+      request(`/incidents/${incidentId}/timeline`, { headers: authHeaders }),
+      request(`/incidents/${incidentId}/notes`, { headers: authHeaders }),
+    ]);
+    setEvidence(evidenceResult.evidence); setTimeline(timelineResult.entries); setNotes(notesResult.notes);
   }
   useEffect(() => { if (project && token) loadIncidents(project).catch((error) => setMessage(error.message)); }, [project, token]);
   useEffect(() => { request("/auth/refresh", { method: "POST" }).then((result) => { setToken(result.access_token); return loadProjects(result.access_token); }).catch(() => undefined); }, []);
@@ -62,6 +79,11 @@ export default function Home() {
     try { await request(`/incidents/${id}/status`, { method: "PATCH", headers: authHeaders, body: JSON.stringify({ status }) }); await loadIncidents(); setMessage(`Incident marked ${status}.`); }
     catch (error) { setMessage(error instanceof Error ? error.message : "Incident update failed"); }
   }
+  async function addNote(incidentId: string) {
+    if (!noteBody.trim()) return;
+    try { await request(`/incidents/${incidentId}/notes`, { method: "POST", headers: authHeaders, body: JSON.stringify({ body: noteBody }) }); setNoteBody(""); await loadInvestigation(incidentId); setMessage("Investigation note added."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Note creation failed"); }
+  }
 
   return <main className="shell">
     <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 2 CONTROL PLANE</span></header>
@@ -69,7 +91,8 @@ export default function Home() {
     {!token ? <section className="card auth-card"><p className="eyebrow">SECURE ACCESS</p><h3>Start a workspace session</h3><form onSubmit={(event) => authenticate("/auth/login", event)}><input aria-label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" type="email" required /><input aria-label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" required /><input aria-label="Organization" value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="Organization (registration only)" /><div className="actions"><button disabled={busy}>Log in</button><button type="button" disabled={busy} onClick={(event) => authenticate("/auth/register", event as unknown as FormEvent)}>Register</button></div></form></section> : <>
       <section className="grid"><article className="card"><p className="label">Projects</p><strong>{projects.length}</strong><p className="muted">PostgreSQL-backed workspaces</p></article><article className="card"><p className="label">Incidents</p><strong>{incidents.length}</strong><p className="muted">Current project incidents</p></article><article className="card"><p className="label">Security</p><strong>RBAC</strong><p className="muted">Audited project access</p></article></section>
       <section className="card workspace"><div><p className="eyebrow">PROJECT WORKSPACE</p><h3>{project?.name ?? "No project selected"}</h3><select aria-label="Project" value={project?.id ?? ""} onChange={(e) => setProject(projects.find((item) => item.id === e.target.value) ?? null)}><option value="">Select project</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div><div className="actions"><button onClick={createProject} disabled={busy}>Create project</button><button onClick={triggerIncident} disabled={busy || !project}>Trigger demo incident</button></div></section>
-      <section className="card"><div className="section-head"><div><p className="eyebrow">INCIDENTS</p><h3>Operational signal</h3></div><span className="badge">LIVE API</span></div>{incidents.length === 0 ? <p className="muted">No incidents for this project yet. Trigger the demo failure to exercise telemetry and deduplication.</p> : <div className="incident-list">{incidents.map((incident) => <div className="incident" key={incident.id}><div><strong>{incident.title}</strong><p className="muted">{incident.severity} · {incident.status}</p></div><select aria-label={`Status for ${incident.title}`} value={incident.status} onChange={(e) => updateIncident(incident.id, e.target.value)}><option>open</option><option>investigating</option><option>resolved</option><option>reopened</option></select></div>)}</div>}</section>
+      <section className="card"><div className="section-head"><div><p className="eyebrow">INCIDENTS</p><h3>Operational signal</h3></div><span className="badge">LIVE API</span></div>{incidents.length === 0 ? <p className="muted">No incidents for this project yet. Trigger the demo failure to exercise telemetry and deduplication.</p> : <div className="incident-list">{incidents.map((incident) => <div className="incident" key={incident.id}><div><strong>{incident.title}</strong><p className="muted">{incident.severity} · {incident.status}</p></div><div className="actions"><button onClick={() => loadInvestigation(incident.id)}>Investigate</button><select aria-label={`Status for ${incident.title}`} value={incident.status} onChange={(e) => updateIncident(incident.id, e.target.value)}><option>open</option><option>investigating</option><option>resolved</option><option>reopened</option></select></div></div>)}</div>}</section>
+      <section className="grid"><article className="card"><p className="eyebrow">TIMELINE</p>{timeline.length === 0 ? <p className="muted">Select Investigate on an incident.</p> : timeline.map((entry) => <div className="investigation-row" key={`${entry.source}-${entry.id}`}><strong>{entry.event_type}</strong><span className="muted">{new Date(entry.occurred_at).toLocaleString()}</span></div>)}</article><article className="card"><p className="eyebrow">EVIDENCE</p>{evidence.length === 0 ? <p className="muted">No evidence selected.</p> : evidence.map((item) => <div className="investigation-row" key={item.id}><strong>{item.source_reference}</strong><span className="muted">{item.content_hash.slice(0, 12)}…</span></div>)}</article><article className="card"><p className="eyebrow">NOTES</p>{notes.map((note) => <div className="investigation-row" key={note.id}><span>{note.body}</span></div>)}<textarea aria-label="Investigation note" value={noteBody} onChange={(e) => setNoteBody(e.target.value)} placeholder="Add an investigation note" /><button disabled={!noteBody.trim() || !investigatedIncidentId} onClick={() => addNote(investigatedIncidentId)}>Add note to selected incident</button></article></section>
     </>}
     {message && <p className="notice">{message}</p>}<footer>SentinelForge AI <span>•</span> Local development mode</footer>
   </main>;
