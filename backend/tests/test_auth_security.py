@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, text
 
 from app import main
 from app.db import SessionLocal
-from app.models import AuditEvent, Organization, OrganizationMember, Project, User
+from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, Service, User
 
 
 def _db_available() -> bool:
@@ -125,6 +125,68 @@ def test_project_rbac_and_organization_membership(monkeypatch):
                 org = db.get(Organization, org_id)
                 if org:
                     db.delete(org)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_telemetry_api_key_scope_revocation_and_audit(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    email = f"telemetry-key-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Telemetry Key Org"})
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        first = client.post("/api/v1/projects", headers=headers, json={"name": "Key Source Project", "organization_id": str(organization_id)})
+        second = client.post("/api/v1/projects", headers=headers, json={"name": "Key Other Project", "organization_id": str(organization_id)})
+        assert first.status_code == 201 and second.status_code == 201
+        project_id = first.json()["id"]
+        other_project_id = second.json()["id"]
+        project_ids.extend([project_id, other_project_id])
+        with SessionLocal() as db:
+            service_one = Service(project_id=project_id, name="Checkout API", slug=f"checkout-{uuid4().hex[:8]}", environment="test")
+            service_two = Service(project_id=project_id, name="Billing API", slug=f"billing-{uuid4().hex[:8]}", environment="test")
+            db.add_all([service_one, service_two])
+            db.commit()
+            service_one_id, service_two_id = str(service_one.id), str(service_two.id)
+        key_response = client.post(f"/api/v1/projects/{project_id}/api-keys", headers=headers, json={"name": "Checkout collector", "service_id": service_one_id})
+        assert key_response.status_code == 201
+        key_data = key_response.json()
+        api_key = key_data["api_key"]
+        assert api_key.startswith("sfk_") and "key_hash" not in key_data
+        telemetry = {"service_id": service_one_id, "deduplication_key": f"key-event-{uuid4().hex}", "severity": "info", "payload": {"source": "api-key-test"}}
+        accepted = client.post(f"/api/v1/projects/{project_id}/events/logs", headers={"X-API-Key": api_key}, json=telemetry)
+        assert accepted.status_code == 201
+        wrong_project = client.post(f"/api/v1/projects/{other_project_id}/events/logs", headers={"X-API-Key": api_key}, json={**telemetry, "deduplication_key": f"wrong-project-{uuid4().hex}"})
+        assert wrong_project.status_code == 401
+        wrong_service = client.post(f"/api/v1/projects/{project_id}/events/logs", headers={"X-API-Key": api_key}, json={**telemetry, "service_id": service_two_id, "deduplication_key": f"wrong-service-{uuid4().hex}"})
+        assert wrong_service.status_code == 403
+        revoked = client.post(f"/api/v1/api-keys/{key_data['id']}/revoke", headers=headers)
+        assert revoked.status_code == 200
+        after_revoke = client.post(f"/api/v1/projects/{project_id}/events/logs", headers={"X-API-Key": api_key}, json={**telemetry, "deduplication_key": f"revoked-{uuid4().hex}"})
+        assert after_revoke.status_code == 401
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert {"telemetry.api_key.created", "telemetry.ingested", "telemetry.api_key.scope_denied", "telemetry.api_key.rejected", "telemetry.api_key.revoked"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            if user:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user.id))
+                if organization_id:
+                    db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.id.in_(project_ids)))
+                db.delete(user)
+            if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
             db.commit()
 
 

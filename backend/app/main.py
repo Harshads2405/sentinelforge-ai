@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AuditEvent, Incident, IncidentEvent, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, User
+from .models import ApiKey, AuditEvent, Incident, IncidentEvent, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, User
 
 settings = get_settings()
 password_hash = PasswordHash.recommended()
@@ -74,6 +74,11 @@ class TelemetryIngest(BaseModel):
     payload: dict
     occurred_at: datetime | None = None
 
+class ApiKeyCreate(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    service_id: str | None = None
+    expires_at: datetime | None = None
+
 class IncidentCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     severity: str = Field(default="medium", max_length=20)
@@ -100,6 +105,23 @@ def _new_refresh_token(db: Session, user: User, family=None, parent=None, reques
     db.add(record)
     db.flush()
     return raw, record
+
+def _api_key_hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+def _telemetry_principal(project_id: str, authorization: str | None, x_api_key: str | None, db: Session):
+    if x_api_key:
+        project = db.get(Project, project_id)
+        digest = _api_key_hash(x_api_key)
+        key = db.scalar(select(ApiKey).where(ApiKey.key_hash == digest))
+        now = datetime.now(timezone.utc)
+        if not project or not key or key.project_id != project.id or key.revoked_at is not None or (key.expires_at and key.expires_at <= now):
+            if project:
+                _audit(db, None, project.organization_id, "telemetry.api_key.rejected", "rejected", details={"key_prefix": x_api_key[:12]}, project_id=project.id)
+                db.commit()
+            raise HTTPException(status_code=401, detail="Invalid or revoked telemetry API key")
+        return None, key
+    return current_user(authorization, db), None
 
 def _rate_limit(key: str, limit: int, window_seconds: int) -> bool:
     try:
@@ -392,9 +414,46 @@ def project_audit(project_id: str, user: User = Depends(current_user), db: Sessi
     events = db.scalars(select(AuditEvent).where(AuditEvent.project_id == project.id).order_by(AuditEvent.created_at.desc())).all()
     return {"events": [{"id": str(event.id), "action": event.action, "outcome": event.outcome, "actor_user_id": str(event.actor_user_id) if event.actor_user_id else None, "created_at": event.created_at} for event in events]}
 
+@app.post("/api/v1/projects/{project_id}/api-keys", status_code=201, tags=["telemetry"])
+def create_api_key(project_id: str, payload: ApiKeyCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, {Role.ADMIN})
+    service = None
+    if payload.service_id:
+        service = db.get(Service, payload.service_id)
+        if not service or service.project_id != project.id:
+            raise HTTPException(status_code=400, detail="Source service does not belong to this project")
+    if payload.expires_at and payload.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="API key expiration must be in the future")
+    raw = f"sfk_{secrets.token_urlsafe(36)}"
+    record = ApiKey(project_id=project.id, service_id=service.id if service else None, created_by_user_id=user.id, name=payload.name.strip(), key_prefix=raw[:12], key_hash=_api_key_hash(raw), expires_at=payload.expires_at)
+    db.add(record)
+    _audit(db, user.id, project.organization_id, "telemetry.api_key.created", "success", details={"key_id": str(record.id), "key_prefix": record.key_prefix, "service_id": str(service.id) if service else None}, project_id=project.id, target_type="api_key", target_id=str(record.id))
+    db.commit()
+    return {"id": str(record.id), "name": record.name, "key_prefix": record.key_prefix, "service_id": str(record.service_id) if record.service_id else None, "expires_at": record.expires_at, "api_key": raw}
+
+@app.post("/api/v1/api-keys/{key_id}/revoke", tags=["telemetry"])
+def revoke_api_key(key_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    record = db.get(ApiKey, key_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="API key not found")
+    project, _ = _project_access(db, user, str(record.project_id), {Role.ADMIN})
+    if record.revoked_at is None:
+        record.revoked_at = datetime.now(timezone.utc)
+    _audit(db, user.id, project.organization_id, "telemetry.api_key.revoked", "success", details={"key_id": str(record.id), "key_prefix": record.key_prefix}, project_id=project.id, target_type="api_key", target_id=str(record.id))
+    db.commit()
+    return {"id": str(record.id), "revoked": True}
+
 @app.post("/api/v1/projects/{project_id}/telemetry/{event_type}", status_code=201, tags=["telemetry"])
-def ingest_telemetry(project_id: str, event_type: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
-    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
+def ingest_telemetry(project_id: str, event_type: str, payload: TelemetryIngest, authorization: str | None = Header(default=None), x_api_key: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
+    user, api_key = _telemetry_principal(project_id, authorization, x_api_key, db)
+    if api_key:
+        project = db.get(Project, project_id)
+        if api_key.service_id and str(payload.service_id) != str(api_key.service_id):
+            _audit(db, None, project.organization_id, "telemetry.api_key.scope_denied", "rejected", details={"key_id": str(api_key.id), "service_id": payload.service_id}, project_id=project.id)
+            db.commit()
+            raise HTTPException(status_code=403, detail="Telemetry API key is scoped to a different service")
+    else:
+        project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
     if event_type not in {"logs", "metrics", "business"}:
         raise HTTPException(status_code=400, detail="Unsupported telemetry event type")
     if payload.service_id:
@@ -417,30 +476,32 @@ def ingest_telemetry(project_id: str, event_type: str, payload: TelemetryIngest,
             incident.last_seen_at = event.occurred_at
             if incident.status == "resolved":
                 incident.status = "reopened"
-            db.add(IncidentEvent(incident_id=incident.id, event_type="telemetry_seen", actor_user_id=user.id, details={"event_id": str(event.id)}))
+            db.add(IncidentEvent(incident_id=incident.id, event_type="telemetry_seen", actor_user_id=user.id if user else None, details={"event_id": str(event.id)}))
         else:
             message = payload.payload.get("message") or f"{event_type} failure detected"
             incident = Incident(project_id=project.id, service_id=payload.service_id, title=str(message)[:255], severity=payload.severity, fingerprint=payload.deduplication_key, first_seen_at=event.occurred_at, last_seen_at=event.occurred_at)
             db.add(incident)
             db.flush()
-            db.add(IncidentEvent(incident_id=incident.id, event_type="created_from_telemetry", actor_user_id=user.id, details={"event_id": str(event.id)}))
+            db.add(IncidentEvent(incident_id=incident.id, event_type="created_from_telemetry", actor_user_id=user.id if user else None, details={"event_id": str(event.id)}))
         incident_id = str(incident.id)
-        _audit(db, user.id, project.organization_id, "incident.created_from_telemetry", "success", details={"incident_id": incident_id, "event_id": str(event.id)}, project_id=project.id, target_type="incident", target_id=incident_id)
-    _audit(db, user.id, project.organization_id, "telemetry.ingested", "success", details={"event_type": event_type, "event_id": str(event.id)}, project_id=project.id, target_type="telemetry_event", target_id=str(event.id))
+        _audit(db, user.id if user else None, project.organization_id, "incident.created_from_telemetry", "success", details={"incident_id": incident_id, "event_id": str(event.id)}, project_id=project.id, target_type="incident", target_id=incident_id)
+    _audit(db, user.id if user else None, project.organization_id, "telemetry.ingested", "success", details={"event_type": event_type, "event_id": str(event.id), "api_key_id": str(api_key.id) if api_key else None}, project_id=project.id, target_type="telemetry_event", target_id=str(event.id))
+    if api_key:
+        api_key.last_used_at = datetime.now(timezone.utc)
     db.commit()
     return {"event_id": str(event.id), "project_id": str(project.id), "source_service": payload.service_id, "event_type": event_type, "occurred_at": event.occurred_at, "severity": event.severity, "payload": event.payload, "correlation_id": event.correlation_id, "deduplication_key": event.deduplication_key, "incident_id": incident_id}
 
 @app.post("/api/v1/projects/{project_id}/events/logs", status_code=201, tags=["telemetry"])
-def ingest_logs(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
-    return ingest_telemetry(project_id, "logs", payload, user, db)
+def ingest_logs(project_id: str, payload: TelemetryIngest, authorization: str | None = Header(default=None), x_api_key: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "logs", payload, authorization, x_api_key, db)
 
 @app.post("/api/v1/projects/{project_id}/events/metrics", status_code=201, tags=["telemetry"])
-def ingest_metrics(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
-    return ingest_telemetry(project_id, "metrics", payload, user, db)
+def ingest_metrics(project_id: str, payload: TelemetryIngest, authorization: str | None = Header(default=None), x_api_key: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "metrics", payload, authorization, x_api_key, db)
 
 @app.post("/api/v1/projects/{project_id}/events/business", status_code=201, tags=["telemetry"])
-def ingest_business_events(project_id: str, payload: TelemetryIngest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
-    return ingest_telemetry(project_id, "business", payload, user, db)
+def ingest_business_events(project_id: str, payload: TelemetryIngest, authorization: str | None = Header(default=None), x_api_key: str | None = Header(default=None), db: Session = Depends(get_db)) -> dict:
+    return ingest_telemetry(project_id, "business", payload, authorization, x_api_key, db)
 
 @app.post("/api/v1/projects/{project_id}/incidents", status_code=201, tags=["incidents"])
 def create_incident(project_id: str, payload: IncidentCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:

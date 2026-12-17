@@ -124,6 +124,21 @@ class Service(Timestamped, Base):
     environment: Mapped[str] = mapped_column(String(40), default="development", nullable=False)
 
 
+class ApiKey(Timestamped, Base):
+    __tablename__ = "api_keys"
+    __table_args__ = (UniqueConstraint("key_hash", name="uq_api_key_hash"), Index("ix_api_keys_project", "project_id"), Index("ix_api_keys_service", "service_id"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    service_id: Mapped[UUID | None] = mapped_column(ForeignKey("services.id", ondelete="CASCADE"))
+    created_by_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    key_prefix: Mapped[str] = mapped_column(String(20), nullable=False)
+    key_hash: Mapped[str] = mapped_column(String(128), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class TelemetryEvent(Base):
     __tablename__ = "telemetry_events"
     __table_args__ = (UniqueConstraint("project_id", "deduplication_key", name="uq_telemetry_dedup"), Index("ix_telemetry_project_time", "project_id", "occurred_at"))
