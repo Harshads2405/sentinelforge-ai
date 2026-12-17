@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
 import logging
+import json
+import time
 from uuid import uuid4
 import httpx
 import jwt
@@ -17,10 +19,38 @@ from .config import get_settings
 from .db import get_db
 from .models import ApiKey, AuditEvent, Incident, IncidentEvent, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, User
 
+try:
+    from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+    REQUEST_COUNT = Counter("sentinelforge_http_requests_total", "HTTP requests", ["method", "path", "status"])
+    REQUEST_LATENCY = Histogram("sentinelforge_http_request_duration_seconds", "HTTP request latency", ["method", "path"])
+except ImportError:  # Dependency is installed in production from requirements.txt.
+    CONTENT_TYPE_LATEST = "text/plain; version=0.0.4"
+    REQUEST_COUNT = None
+    REQUEST_LATENCY = None
+    def generate_latest():
+        return b"# prometheus_client is not installed\n"
+
+try:
+    from opentelemetry import trace
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+except ImportError:  # Keep local development/test startup usable before dependency installation.
+    trace = None
+    FastAPIInstrumentor = None
+
 settings = get_settings()
 password_hash = PasswordHash.recommended()
 _local_rate_limits: dict[str, tuple[int, datetime]] = {}
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        return json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "level": record.levelname, "logger": record.name, "message": record.getMessage()})
+
+_handler = logging.StreamHandler()
+_handler.setFormatter(JsonFormatter())
+logging.basicConfig(level=logging.INFO, handlers=[_handler], force=True)
 logger = logging.getLogger("sentinelforge.api")
 app = FastAPI(title="SentinelForge AI API", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -29,9 +59,29 @@ app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], all
 async def request_id_middleware(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or str(uuid4())
     request.state.request_id = request_id
-    response = await call_next(request)
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("request_failed", extra={"request_id": request_id})
+        raise
+    finally:
+        elapsed = time.perf_counter() - started
+        path = request.url.path
+        if REQUEST_LATENCY:
+            REQUEST_LATENCY.labels(request.method, path).observe(elapsed)
+        if 'response' in locals() and REQUEST_COUNT:
+            REQUEST_COUNT.labels(request.method, path, str(response.status_code)).inc()
+        logger.info(json.dumps({"event": "http_request", "request_id": request_id, "method": request.method, "path": path, "status": response.status_code if 'response' in locals() else 500, "duration_ms": round(elapsed * 1000, 2)}))
     response.headers["x-request-id"] = request_id
     return response
+
+if FastAPIInstrumentor:
+    if settings.otel_exporter_otlp_endpoint:
+        provider = TracerProvider(resource=Resource.create({"service.name": settings.otel_service_name}))
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)))
+        trace.set_tracer_provider(provider)
+    FastAPIInstrumentor.instrument_app(app)
 
 users: dict[str, dict] = {}
 tokens: dict[str, str] = {}
@@ -201,18 +251,26 @@ def liveness() -> dict:
 
 @app.get("/health/ready", tags=["system"])
 def readiness() -> dict:
-    # Dependency probes will be wired to the repositories during Day 1 persistence work.
-    # Keep this explicit so orchestration never mistakes configured URLs for live services.
-    return {
-        "status": "degraded",
-        "service": "sentinelforge-api",
-        "dependencies": {
-            "database": {"status": "not_checked", "configured": bool(settings.database_url)},
-            "valkey": {"status": "not_checked", "configured": bool(settings.valkey_url)},
-            "ollama": {"status": "optional"},
-        },
-        "timestamp": datetime.now(timezone.utc),
-    }
+    from .db import engine
+    dependency_status = {}
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        dependency_status["database"] = {"status": "ok"}
+    except Exception as error:
+        dependency_status["database"] = {"status": "unavailable", "error": type(error).__name__}
+    try:
+        client = redis.Redis.from_url(settings.valkey_url, socket_connect_timeout=0.2, socket_timeout=0.2)
+        client.ping()
+        dependency_status["valkey"] = {"status": "ok"}
+    except redis.RedisError as error:
+        dependency_status["valkey"] = {"status": "unavailable", "error": type(error).__name__}
+    ready = dependency_status["database"]["status"] == "ok"
+    return {"status": "ok" if ready else "degraded", "service": "sentinelforge-api", "ready": ready, "dependencies": {**dependency_status, "ollama": {"status": "optional"}}, "timestamp": datetime.now(timezone.utc)}
+
+@app.get("/metrics", tags=["system"])
+def metrics() -> Response:
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 @app.post("/api/v1/auth/register", status_code=201, tags=["auth"])
 def register(payload: Registration, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:

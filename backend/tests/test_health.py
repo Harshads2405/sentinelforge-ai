@@ -12,15 +12,23 @@ def test_liveness() -> None:
     assert response.json()["status"] == "alive"
 
 
-def test_readiness_does_not_claim_dependencies_are_live() -> None:
+def test_readiness_reports_dependency_states() -> None:
     response = client.get("/health/ready")
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "degraded"
-    assert body["dependencies"]["database"]["status"] == "not_checked"
+    assert body["status"] in {"ok", "degraded"}
+    assert body["ready"] is (body["status"] == "ok")
+    assert body["dependencies"]["database"]["status"] in {"ok", "unavailable"}
+    assert body["dependencies"]["valkey"]["status"] in {"ok", "unavailable"}
 
 
 def test_core_health() -> None:
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["service"] == "sentinelforge-api"
+
+
+def test_metrics_endpoint() -> None:
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert "sentinelforge_http" in response.text or "prometheus_client is not installed" in response.text

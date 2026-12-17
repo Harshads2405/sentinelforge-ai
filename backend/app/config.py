@@ -4,7 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_env: str = "development"
-    api_host: str = "0.0.0.0"
+    api_host: str = "127.0.0.1"
     api_port: int = 8000
     database_url: str = "postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge"
     valkey_url: str = "redis://localhost:6379/0"
@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     failed_password_threshold: int = 5
     login_lockout_minutes: int = 15
     rate_limit_redis_url: str = "redis://localhost:6379/0"
+    otel_service_name: str = "sentinelforge-api"
+    otel_exporter_otlp_endpoint: str | None = None
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")

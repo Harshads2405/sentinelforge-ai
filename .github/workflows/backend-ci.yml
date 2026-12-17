@@ -1,0 +1,41 @@
+name: SentinelForge backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-scan:
+    runs-on: ubuntu-latest
+    env:
+      JWT_SECRET: ci-only-secret-that-is-longer-than-32-characters
+      DATABASE_URL: postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge
+      APP_ENV: test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sentinelforge
+          POSTGRES_PASSWORD: sentinelforge
+          POSTGRES_DB: sentinelforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinelforge -d sentinelforge"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: pip install pip-audit bandit
+      - run: python -m pytest -q tests
+      - run: pip-audit -r requirements.txt
+      - run: bandit -r app -ll
