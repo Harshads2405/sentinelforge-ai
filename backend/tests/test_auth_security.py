@@ -81,8 +81,14 @@ def test_project_rbac_and_organization_membership(monkeypatch):
         created = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "RBAC Demo", "organization_id": str(organization_id)})
         assert created.status_code == 201
         project_id = created.json()["id"]
+        hidden = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "RBAC Hidden", "organization_id": str(organization_id)})
+        assert hidden.status_code == 201
+        hidden_project_id = hidden.json()["id"]
         assert admin_client.post(f"/api/v1/projects/{project_id}/members", headers=admin_headers, json={"email": member_email, "role": "reviewer"}).status_code == 201
-        assert member_client.get("/api/v1/projects", headers=member_headers).status_code == 200
+        visible_projects = member_client.get("/api/v1/projects", headers=member_headers)
+        assert visible_projects.status_code == 200
+        assert {project["id"] for project in visible_projects.json()["projects"]} == {project_id}
+        assert member_client.get(f"/api/v1/projects/{hidden_project_id}/audit", headers=member_headers).status_code == 403
         assert member_client.get(f"/api/v1/projects/{project_id}/audit", headers=member_headers).status_code == 200
         telemetry = {"deduplication_key": f"evt-{uuid4().hex}", "severity": "error", "payload": {"message": "checkout failed"}}
         ingested = admin_client.post(f"/api/v1/projects/{project_id}/events/logs", headers=admin_headers, json=telemetry)

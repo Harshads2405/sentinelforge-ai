@@ -10,7 +10,7 @@ from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Request, Re
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
@@ -309,7 +309,20 @@ def logout_all(response: Response, user: User = Depends(current_user), db: Sessi
 @app.get("/api/v1/projects", tags=["projects"])
 def list_projects(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     organization_ids = db.scalars(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id)).all()
-    records = db.scalars(select(Project).where(Project.organization_id.in_(organization_ids)).order_by(Project.created_at.desc())).all()
+    admin_organization_ids = db.scalars(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id, OrganizationMember.role == Role.ADMIN.value)).all()
+    records = db.scalars(
+        select(Project)
+        .outerjoin(ProjectMember, ProjectMember.project_id == Project.id)
+        .where(
+            Project.organization_id.in_(organization_ids),
+            or_(
+                Project.organization_id.in_(admin_organization_ids),
+                ProjectMember.user_id == user.id,
+            ),
+        )
+        .distinct()
+        .order_by(Project.created_at.desc())
+    ).all()
     return {"projects": [{"id": str(p.id), "name": p.name, "slug": p.slug, "repository_url": p.repository_url, "organization_id": str(p.organization_id)} for p in records]}
 
 @app.get("/api/v1/organizations/{organization_id}/members", tags=["organizations"])
