@@ -57,6 +57,11 @@ def test_cookie_secure_flag_follows_environment(monkeypatch):
     assert main._secure_cookies() is False
 
 
+def test_evidence_redaction_removes_credentials():
+    redacted = main._redact_evidence({"password": "hidden", "nested": {"api_key": "secret", "message": "Authorization: Bearer abc.def"}})
+    assert redacted == {"password": "[REDACTED]", "nested": {"api_key": "[REDACTED]", "message": "Authorization: Bearer [REDACTED]"}}
+
+
 @pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)

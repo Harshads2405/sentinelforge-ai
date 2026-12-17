@@ -3,6 +3,7 @@ import hashlib
 import secrets
 import logging
 import json
+import re
 import time
 from uuid import uuid4
 import httpx
@@ -17,7 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import ApiKey, AuditEvent, Incident, IncidentEvent, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, User
+from .models import ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, Role, Service, TelemetryEvent, TimelineEntry, User
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -138,9 +139,40 @@ class IncidentCreate(BaseModel):
 class IncidentStatusChange(BaseModel):
     status: str = Field(pattern="^(open|investigating|resolved|reopened)$")
 
+class EvidenceCreate(BaseModel):
+    source_type: str = Field(min_length=2, max_length=60)
+    source_reference: str = Field(min_length=1, max_length=255)
+    content: dict
+    correlation_id: str | None = None
+    occurred_at: datetime | None = None
+
+class InvestigationNoteCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=10000)
+
+class AssignmentChange(BaseModel):
+    assignee_user_id: str
+    status: str = Field(default="assigned", pattern="^(assigned|in_progress|complete)$")
+
 def _audit(db: Session, user_id, organization_id, action: str, outcome: str, request_id: str | None = None, details: dict | None = None, project_id=None, target_type: str | None = None, target_id: str | None = None):
     if organization_id:
         db.add(AuditEvent(actor_user_id=user_id, organization_id=organization_id, project_id=project_id, action=action, outcome=outcome, request_id=request_id or str(uuid4()), target_type=target_type or action.split(".")[0], target_id=target_id or (str(project_id) if project_id else (str(user_id) if user_id else None)), details=details))
+
+def _redact_evidence(value):
+    secret_key = re.compile(r"(password|passwd|secret|token|api[_-]?key|authorization|private[_-]?key)", re.I)
+    if isinstance(value, dict):
+        return {key: "[REDACTED]" if secret_key.search(str(key)) else _redact_evidence(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_evidence(item) for item in value]
+    if isinstance(value, str):
+        return re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", value)
+    return value
+
+def _incident_for_access(db: Session, incident_id: str, user: User, roles: set[Role]):
+    incident = db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    project, role = _project_access(db, user, str(incident.project_id), roles)
+    return incident, project, role
 
 def _organization_id(db: Session, user_id):
     return db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user_id))
@@ -610,6 +642,71 @@ def update_incident_status(incident_id: str, payload: IncidentStatusChange, user
     _audit(db, user.id, project.organization_id, "incident.status_updated", "success", details={"incident_id": str(incident.id), "status": payload.status}, project_id=project.id)
     db.commit()
     return {"id": str(incident.id), "status": incident.status}
+
+@app.get("/api/v1/incidents/{incident_id}/timeline", tags=["investigation"])
+def incident_timeline(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    entries = db.scalars(select(TimelineEntry).where(TimelineEntry.incident_id == incident.id).order_by(TimelineEntry.occurred_at.asc(), TimelineEntry.created_at.asc())).all()
+    result = [{"id": str(item.id), "event_type": item.event_type, "source": item.source, "source_id": item.source_id, "summary": item.summary, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at} for item in entries]
+    for item in db.scalars(select(IncidentEvent).where(IncidentEvent.incident_id == incident.id)).all():
+        result.append({"id": str(item.id), "event_type": item.event_type, "source": "incident_event", "source_id": str(item.id), "summary": item.details or {}, "correlation_id": None, "occurred_at": item.created_at, "created_at": item.created_at})
+    for item in db.scalars(select(TelemetryEvent).where(TelemetryEvent.project_id == project.id, TelemetryEvent.deduplication_key == incident.fingerprint)).all():
+        result.append({"id": str(item.id), "event_type": item.event_type, "source": "telemetry", "source_id": str(item.id), "summary": {"severity": item.severity, "payload": _redact_evidence(item.payload)}, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at})
+    result.sort(key=lambda item: (item["occurred_at"], item["created_at"], item["id"]))
+    return {"entries": result}
+
+@app.get("/api/v1/incidents/{incident_id}/evidence", tags=["investigation"])
+def incident_evidence(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    items = db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id).order_by(EvidenceItem.occurred_at.asc())).all()
+    return {"evidence": [{"id": str(item.id), "source_type": item.source_type, "source_reference": item.source_reference, "content_hash": item.content_hash, "content": item.content, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "collected_at": item.collected_at, "retention_state": item.retention_state} for item in items]}
+
+@app.post("/api/v1/incidents/{incident_id}/evidence", status_code=201, tags=["investigation"])
+def add_incident_evidence(incident_id: str, payload: EvidenceCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
+    redacted = _redact_evidence(payload.content)
+    canonical = json.dumps(redacted, sort_keys=True, separators=(",", ":"), default=str)
+    content_hash = hashlib.sha256(canonical.encode()).hexdigest()
+    existing = db.scalar(select(EvidenceItem).where(EvidenceItem.project_id == project.id, EvidenceItem.source_reference == payload.source_reference, EvidenceItem.content_hash == content_hash))
+    if existing:
+        return {"id": str(existing.id), "content_hash": existing.content_hash, "deduplicated": True}
+    item = EvidenceItem(project_id=project.id, incident_id=incident.id, created_by_user_id=user.id, source_type=payload.source_type, source_reference=payload.source_reference, content_hash=content_hash, content=redacted, correlation_id=payload.correlation_id, occurred_at=payload.occurred_at or datetime.now(timezone.utc))
+    db.add(item); db.flush()
+    db.add(TimelineEntry(incident_id=incident.id, event_type="evidence_collected", source=payload.source_type, source_id=str(item.id), summary={"source_reference": payload.source_reference, "content_hash": content_hash}, correlation_id=payload.correlation_id, occurred_at=item.occurred_at))
+    _audit(db, user.id, project.organization_id, "investigation.evidence.created", "success", details={"evidence_id": str(item.id), "content_hash": content_hash}, project_id=project.id, target_type="evidence", target_id=str(item.id))
+    db.commit()
+    return {"id": str(item.id), "content_hash": content_hash, "deduplicated": False}
+
+@app.post("/api/v1/incidents/{incident_id}/notes", status_code=201, tags=["investigation"])
+def add_investigation_note(incident_id: str, payload: InvestigationNoteCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
+    note = InvestigationNote(incident_id=incident.id, project_id=project.id, author_user_id=user.id, body=payload.body.strip())
+    db.add(note); db.flush()
+    _audit(db, user.id, project.organization_id, "investigation.note.created", "success", details={"note_id": str(note.id)}, project_id=project.id, target_type="investigation_note", target_id=str(note.id))
+    db.commit()
+    return {"id": str(note.id), "body": note.body, "author_user_id": str(user.id), "created_at": note.created_at}
+
+@app.get("/api/v1/incidents/{incident_id}/notes", tags=["investigation"])
+def list_investigation_notes(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    notes = db.scalars(select(InvestigationNote).where(InvestigationNote.incident_id == incident.id).order_by(InvestigationNote.created_at.asc())).all()
+    return {"notes": [{"id": str(note.id), "body": note.body, "author_user_id": str(note.author_user_id), "version": note.version, "created_at": note.created_at} for note in notes]}
+
+@app.patch("/api/v1/incidents/{incident_id}/assignment", tags=["investigation"])
+def assign_investigation(incident_id: str, payload: AssignmentChange, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN))
+    assignee = db.get(User, payload.assignee_user_id)
+    if not assignee or not db.scalar(select(OrganizationMember.id).where(OrganizationMember.organization_id == project.organization_id, OrganizationMember.user_id == assignee.id)):
+        raise HTTPException(status_code=400, detail="Assignee must belong to the project organization")
+    assignment = db.scalar(select(InvestigationAssignment).where(InvestigationAssignment.incident_id == incident.id))
+    if assignment:
+        assignment.assignee_user_id = assignee.id; assignment.status = payload.status
+    else:
+        assignment = InvestigationAssignment(incident_id=incident.id, project_id=project.id, assignee_user_id=assignee.id, status=payload.status)
+        db.add(assignment)
+    _audit(db, user.id, project.organization_id, "investigation.assignment.updated", "success", details={"assignment_id": str(assignment.id), "assignee_user_id": str(assignee.id), "status": payload.status}, project_id=project.id, target_type="assignment", target_id=str(assignment.id))
+    db.commit()
+    return {"id": str(assignment.id), "incident_id": str(incident.id), "assignee_user_id": str(assignee.id), "status": assignment.status}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
