@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, RemediationProposal, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
 from .repository_indexer import RepositorySyncError, sync_repository
 
@@ -917,6 +917,64 @@ def get_analysis_run(run_id: str, user: User = Depends(current_user), db: Sessio
         raise HTTPException(status_code=404, detail="Analysis run not found")
     _project_access(db, user, str(run.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     return {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": run.result, "error": run.error_message, "started_at": run.started_at, "completed_at": run.completed_at}
+
+def _proposal_text(result: dict, key: str, limit: int) -> str:
+    value = result.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=422, detail=f"Analysis result is missing {key}")
+    return value.strip()[:limit]
+
+def _proposal_paths(result: dict) -> list[str]:
+    values = result.get("candidate_paths")
+    if not isinstance(values, list) or not values:
+        raise HTTPException(status_code=422, detail="Analysis result must include candidate paths")
+    paths = []
+    for value in values[:50]:
+        raw = value.get("path") if isinstance(value, dict) else value
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=422, detail="Candidate paths must be strings")
+        path = raw.strip().replace("\\", "/")
+        if not path or path.startswith("/") or re.match(r"^[A-Za-z]:", path) or ".." in path.split("/") or re.search(r"(^|/)(\.env|.*(secret|credential|password|token|private.key).*)$", path, re.I):
+            raise HTTPException(status_code=422, detail="Analysis result contains an unsafe candidate path")
+        paths.append(path)
+    return sorted(set(paths))
+
+@app.post("/api/v1/analysis-runs/{run_id}/proposal", status_code=201, tags=["remediation"])
+def create_remediation_proposal(run_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    run = db.get(AnalysisRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    project, _ = _project_access(db, user, str(run.project_id), _role_set(Role.ADMIN, Role.DEVELOPER))
+    if run.status != "completed" or not isinstance(run.result, dict):
+        raise HTTPException(status_code=409, detail="Only completed analysis runs can create proposals")
+    snapshot = db.get(RepositorySnapshot, run.repository_snapshot_id) if run.repository_snapshot_id else None
+    if not snapshot or snapshot.status != "completed":
+        raise HTTPException(status_code=409, detail="A completed repository snapshot is required")
+    result = run.result
+    patch_diff = _proposal_text(result, "patch_diff", 200000)
+    candidate_paths = _proposal_paths(result)
+    confidence = result.get("confidence")
+    if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        raise HTTPException(status_code=422, detail="Analysis confidence must be between 0 and 1")
+    risk = result.get("risk", "medium")
+    if risk not in {"low", "medium", "high", "critical"}:
+        raise HTTPException(status_code=422, detail="Analysis risk is invalid")
+    patch_digest = hashlib.sha256(patch_diff.encode()).hexdigest()
+    if db.scalar(select(RemediationProposal).where(RemediationProposal.analysis_run_id == run.id, RemediationProposal.patch_digest == patch_digest)):
+        raise HTTPException(status_code=409, detail="A proposal already exists for this analysis run")
+    proposal = RemediationProposal(project_id=project.id, incident_id=run.incident_id, analysis_run_id=run.id, repository_snapshot_id=snapshot.id, created_by_user_id=user.id, base_commit_sha=snapshot.commit_sha, patch_digest=patch_digest, candidate_paths=candidate_paths, patch_diff=patch_diff, rationale=_proposal_text(result, "rationale", 20000), test_strategy=_proposal_text(result, "test_strategy", 10000), rollback_strategy=_proposal_text(result, "rollback_strategy", 10000), risk=risk, confidence=float(confidence), status="draft")
+    db.add(proposal); db.flush()
+    _audit(db, user.id, project.organization_id, "remediation.proposal.created", "success", request_id=request.headers.get("x-request-id"), details={"proposal_id": str(proposal.id), "analysis_run_id": str(run.id), "patch_digest": patch_digest, "base_commit_sha": snapshot.commit_sha}, project_id=project.id, target_type="remediation_proposal", target_id=str(proposal.id))
+    db.commit()
+    return {"id": str(proposal.id), "incident_id": str(proposal.incident_id), "status": proposal.status, "base_commit_sha": proposal.base_commit_sha, "patch_digest": proposal.patch_digest, "candidate_paths": proposal.candidate_paths, "risk": proposal.risk, "confidence": proposal.confidence}
+
+@app.get("/api/v1/remediation-proposals/{proposal_id}", tags=["remediation"])
+def get_remediation_proposal(proposal_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    proposal = db.get(RemediationProposal, proposal_id)
+    if not proposal:
+        raise HTTPException(status_code=404, detail="Remediation proposal not found")
+    _project_access(db, user, str(proposal.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    return {"id": str(proposal.id), "incident_id": str(proposal.incident_id), "status": proposal.status, "base_commit_sha": proposal.base_commit_sha, "patch_digest": proposal.patch_digest, "candidate_paths": proposal.candidate_paths, "patch_diff": proposal.patch_diff, "rationale": proposal.rationale, "test_strategy": proposal.test_strategy, "rollback_strategy": proposal.rollback_strategy, "risk": proposal.risk, "confidence": proposal.confidence}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:

@@ -75,8 +75,8 @@ def generate_incident_analysis(context: dict) -> dict:
     settings = get_settings()
     prompt = (
         "Analyze this reliability incident using only the supplied evidence. Return JSON with keys "
-        "summary, root_cause, candidate_paths, rationale, test_strategy, rollback_strategy, risk, confidence. "
-        "Do not include secrets or invent file paths.\n\n" + json.dumps(context, sort_keys=True)
+        "summary, root_cause, candidate_paths, patch_diff, rationale, test_strategy, rollback_strategy, risk, confidence. "
+        "Return a unified diff in patch_diff, do not include secrets, and do not invent file paths.\n\n" + json.dumps(context, sort_keys=True)
     )
     response = httpx.post(
         f"{settings.ollama_base_url.rstrip('/')}/api/generate",

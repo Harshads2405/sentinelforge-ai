@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, text
 
 from app import main
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, Service, User
+from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -52,7 +52,7 @@ def test_incident_analysis_persists_redacted_run(monkeypatch):
 
     def fake_analysis(context):
         seen_context.update(context)
-        return {"summary": "Pool exhaustion identified", "root_cause": "Unsafe pool sizing", "confidence": 0.8}
+        return {"summary": "Pool exhaustion identified", "root_cause": "Unsafe pool sizing", "candidate_paths": ["services/checkout/pool.py"], "patch_diff": "diff --git a/services/checkout/pool.py b/services/checkout/pool.py\n--- a/services/checkout/pool.py\n+++ b/services/checkout/pool.py\n@@\n-max_pool = 100\n+max_pool = min(configured_pool, 100)\n", "rationale": "Bound the pool size to the configured safe maximum.", "test_strategy": "Run checkout pool tests.", "rollback_strategy": "Revert the approved commit.", "risk": "medium", "confidence": 0.8}
 
     monkeypatch.setattr(main, "generate_incident_analysis", fake_analysis)
     email = f"analysis-test-{uuid4().hex[:8]}@example.com"
@@ -70,6 +70,12 @@ def test_incident_analysis_persists_redacted_run(monkeypatch):
         project = client.post("/api/v1/projects", headers=headers, json={"name": "Analysis Project", "organization_id": str(organization_id)})
         assert project.status_code == 201
         project_id = project.json()["id"]; project_ids.append(project_id)
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            repository = Repository(project_id=project_id, connected_by_user_id=user.id, url="https://github.com/example/analysis.git", provider="git", default_branch="main", status="synced", last_commit_sha="commit-analysis-001")
+            db.add(repository); db.flush()
+            db.add(RepositorySnapshot(repository_id=repository.id, project_id=project_id, commit_sha="commit-analysis-001", status="completed", snapshot_metadata={"files": [{"path": "services/checkout/pool.py", "language": "python"}], "services": ["checkout"]}))
+            db.commit()
         incident = client.post(f"/api/v1/projects/{project_id}/incidents", headers=headers, json={"title": "Checkout pool failure", "fingerprint": f"analysis-{uuid4().hex}"})
         assert incident.status_code == 201
         evidence = client.post(f"/api/v1/incidents/{incident.json()['id']}/evidence", headers=headers, json={"source_type": "trace", "source_reference": "pool.py", "content": {"message": "failure", "api_key": "must-not-reach-model"}})
@@ -79,9 +85,13 @@ def test_incident_analysis_persists_redacted_run(monkeypatch):
         assert seen_context["evidence"][0]["content"]["api_key"] == "[REDACTED]"
         fetched = client.get(f"/api/v1/analysis-runs/{run.json()['id']}", headers=headers)
         assert fetched.status_code == 200 and fetched.json()["result"]["confidence"] == 0.8
+        proposal = client.post(f"/api/v1/analysis-runs/{run.json()['id']}/proposal", headers=headers)
+        assert proposal.status_code == 201 and proposal.json()["base_commit_sha"] == "commit-analysis-001" and len(proposal.json()["patch_digest"]) == 64
+        proposal_detail = client.get(f"/api/v1/remediation-proposals/{proposal.json()['id']}", headers=headers)
+        assert proposal_detail.status_code == 200 and proposal_detail.json()["patch_diff"].startswith("diff --git")
         with SessionLocal() as db:
             actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
-            assert "remediation.analysis.completed" in actions
+            assert {"remediation.analysis.completed", "remediation.proposal.created"}.issubset(actions)
     finally:
         with SessionLocal() as db:
             user = db.scalar(select(User).where(User.email_normalized == email))
