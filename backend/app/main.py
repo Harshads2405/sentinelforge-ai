@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
 from .models import ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .repository_indexer import RepositorySyncError, sync_repository
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -157,6 +158,7 @@ class RepositoryCreate(BaseModel):
     url: str = Field(min_length=5, max_length=2048)
     provider: str = Field(default="git", max_length=40)
     default_branch: str = Field(default="main", max_length=255)
+    credentials_secret_ref: str | None = Field(default=None, max_length=255)
 
 class RemediationPlanCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
@@ -741,11 +743,11 @@ def connect_repository(project_id: str, payload: RepositoryCreate, user: User = 
     project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN))
     if db.scalar(select(Repository).where(Repository.project_id == project.id, Repository.url == payload.url.strip())):
         raise HTTPException(status_code=409, detail="Repository is already connected to this project")
-    repository = Repository(project_id=project.id, connected_by_user_id=user.id, url=payload.url.strip(), provider=payload.provider.strip().lower(), default_branch=payload.default_branch.strip())
+    repository = Repository(project_id=project.id, connected_by_user_id=user.id, url=payload.url.strip(), provider=payload.provider.strip().lower(), default_branch=payload.default_branch.strip(), credentials_secret_ref=payload.credentials_secret_ref)
     db.add(repository); db.flush()
     _audit(db, user.id, project.organization_id, "repository.connected", "success", details={"repository_id": str(repository.id), "url": repository.url}, project_id=project.id, target_type="repository", target_id=str(repository.id))
     db.commit()
-    return {"id": str(repository.id), "project_id": str(project.id), "url": repository.url, "provider": repository.provider, "default_branch": repository.default_branch, "status": repository.status}
+    return {"id": str(repository.id), "project_id": str(project.id), "url": repository.url, "provider": repository.provider, "default_branch": repository.default_branch, "status": repository.status, "credentials_configured": bool(repository.credentials_secret_ref)}
 
 @app.get("/api/v1/projects/{project_id}/repositories", tags=["repositories"])
 def list_repositories(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
@@ -759,18 +761,34 @@ def request_repository_sync(repository_id: str, user: User = Depends(current_use
     if not repository:
         raise HTTPException(status_code=404, detail="Repository not found")
     project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER))
-    repository.status = "sync_requested"
-    snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="pending", status="requested", snapshot_metadata={"source": "controlled_sync"})
+    repository.status = "syncing"
+    try:
+        indexed = sync_repository(repository.url, repository.default_branch)
+        snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha=indexed["commit_sha"], status="completed", snapshot_metadata=indexed["metadata"])
+        repository.status = "synced"
+        repository.last_commit_sha = indexed["commit_sha"]
+        repository.last_synced_at = datetime.now(timezone.utc)
+    except (RepositorySyncError, OSError) as error:
+        snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="unknown", status="failed", snapshot_metadata={"source": "controlled_sync"}, error_message=str(error)[:1000])
+        repository.status = "sync_failed"
     db.add(snapshot); db.flush()
     _audit(db, user.id, project.organization_id, "repository.sync.requested", "success", details={"repository_id": str(repository.id), "snapshot_id": str(snapshot.id)}, project_id=project.id, target_type="repository_snapshot", target_id=str(snapshot.id))
     db.commit()
-    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status}
+    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status, "commit_sha": snapshot.commit_sha, "metadata": snapshot.snapshot_metadata, "error": snapshot.error_message}
 
 @app.get("/api/v1/incidents/{incident_id}/repository-context", tags=["repositories"])
 def incident_repository_context(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     repositories = db.scalars(select(Repository).where(Repository.project_id == project.id)).all()
-    return {"incident_id": str(incident.id), "repositories": [{"id": str(item.id), "url": item.url, "status": item.status, "last_commit_sha": item.last_commit_sha} for item in repositories], "candidates": []}
+    snapshots = db.scalars(select(RepositorySnapshot).where(RepositorySnapshot.project_id == project.id, RepositorySnapshot.status == "completed").order_by(RepositorySnapshot.created_at.desc())).all()
+    candidates = []
+    for item in snapshots:
+        for evidence in db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id)).all():
+            source = evidence.source_reference.lower()
+            for file in item.snapshot_metadata.get("files", []):
+                if source in file.get("path", "").lower() or any(token in file.get("path", "").lower() for token in incident.title.lower().split() if len(token) > 4):
+                    candidates.append({"path": file["path"], "repository_id": str(item.repository_id), "reason": "evidence or incident-title correlation", "confidence": 0.75})
+    return {"incident_id": str(incident.id), "repositories": [{"id": str(item.id), "url": item.url, "status": item.status, "last_commit_sha": item.last_commit_sha, "credentials_configured": bool(item.credentials_secret_ref)} for item in repositories], "candidates": candidates[:50]}
 
 @app.post("/api/v1/incidents/{incident_id}/remediation-plans", status_code=201, tags=["remediation"])
 def create_remediation_plan(incident_id: str, payload: RemediationPlanCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:

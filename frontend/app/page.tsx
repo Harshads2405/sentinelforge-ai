@@ -8,6 +8,8 @@ type Incident = { id: string; title: string; severity: string; status: string; f
 type Evidence = { id: string; source_type: string; source_reference: string; content_hash: string; content: Record<string, unknown>; occurred_at: string };
 type TimelineEntry = { id: string; event_type: string; source: string; summary: Record<string, unknown>; occurred_at: string };
 type Note = { id: string; body: string; author_user_id: string; created_at: string };
+type Repository = { id: string; url: string; status: string; last_commit_sha?: string; credentials_configured?: boolean };
+type RemediationPlan = { id: string; title: string; summary: string; status: string; risk: string; confidence: number };
 
 async function request(path: string, options: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
@@ -34,6 +36,9 @@ export default function Home() {
   const [evidenceReference, setEvidenceReference] = useState("");
   const [evidenceContent, setEvidenceContent] = useState("");
   const [assigneeId, setAssigneeId] = useState("");
+  const [repositories, setRepositories] = useState<Repository[]>([]);
+  const [plans, setPlans] = useState<RemediationPlan[]>([]);
+  const [repositoryUrl, setRepositoryUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -47,6 +52,11 @@ export default function Home() {
     const result = await request(`/projects/${selected.id}/incidents`, { headers: authHeaders });
     setIncidents(result.incidents);
   }
+  async function loadRepositories(selected = project) {
+    if (!selected) return;
+    const result = await request(`/projects/${selected.id}/repositories`, { headers: authHeaders });
+    setRepositories(result.repositories);
+  }
   async function loadInvestigation(incidentId: string) {
     setInvestigatedIncidentId(incidentId);
     const [evidenceResult, timelineResult, notesResult] = await Promise.all([
@@ -55,8 +65,10 @@ export default function Home() {
       request(`/incidents/${incidentId}/notes`, { headers: authHeaders }),
     ]);
     setEvidence(evidenceResult.evidence); setTimeline(timelineResult.entries); setNotes(notesResult.notes);
+    const [plansResult] = await Promise.all([request(`/incidents/${incidentId}/remediation-plans`, { headers: authHeaders })]);
+    setPlans(plansResult.plans);
   }
-  useEffect(() => { if (project && token) loadIncidents(project).catch((error) => setMessage(error.message)); }, [project, token]);
+  useEffect(() => { if (project && token) { loadIncidents(project).catch((error) => setMessage(error.message)); loadRepositories(project).catch((error) => setMessage(error.message)); } }, [project, token]);
   useEffect(() => { request("/auth/refresh", { method: "POST" }).then((result) => { setToken(result.access_token); return loadProjects(result.access_token); }).catch(() => undefined); }, []);
 
   async function authenticate(path: string, event: FormEvent) {
@@ -98,6 +110,15 @@ export default function Home() {
     try { await request(`/incidents/${investigatedIncidentId}/assignment`, { method: "PATCH", headers: authHeaders, body: JSON.stringify({ assignee_user_id: assigneeId, status: "assigned" }) }); setMessage("Incident assignment updated."); }
     catch (error) { setMessage(error instanceof Error ? error.message : "Assignment update failed"); }
   }
+  async function connectRepository() {
+    if (!project || !repositoryUrl.trim()) return;
+    try { const result = await request(`/projects/${project.id}/repositories`, { method: "POST", headers: authHeaders, body: JSON.stringify({ url: repositoryUrl }) }); setRepositories((items) => [result, ...items]); setRepositoryUrl(""); setMessage("Repository connected."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Repository connection failed"); }
+  }
+  async function syncRepository(repositoryId: string) {
+    try { const result = await request(`/repositories/${repositoryId}/sync`, { method: "POST", headers: authHeaders }); setRepositories((items) => items.map((item) => item.id === repositoryId ? { ...item, status: result.status, last_commit_sha: result.commit_sha } : item)); setMessage(`Repository sync ${result.status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Repository sync failed"); }
+  }
 
   return <main className="shell">
     <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 3 INVESTIGATIONS</span></header>
@@ -106,8 +127,10 @@ export default function Home() {
     {!token ? <section className="card auth-card"><p className="eyebrow">SECURE ACCESS</p><h3>Start a workspace session</h3><form onSubmit={(event) => authenticate("/auth/login", event)}><input aria-label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" type="email" required /><input aria-label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" required /><input aria-label="Organization" value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="Organization (registration only)" /><div className="actions"><button disabled={busy}>Log in</button><button type="button" disabled={busy} onClick={(event) => authenticate("/auth/register", event as unknown as FormEvent)}>Register</button></div></form></section> : <>
       <section className="grid"><article className="card"><p className="label">Projects</p><strong>{projects.length}</strong><p className="muted">PostgreSQL-backed workspaces</p></article><article className="card"><p className="label">Incidents</p><strong>{incidents.length}</strong><p className="muted">Current project incidents</p></article><article className="card"><p className="label">Security</p><strong>RBAC</strong><p className="muted">Audited project access</p></article></section>
       <section id="projects" className="card workspace"><div><p className="eyebrow">PROJECT WORKSPACE</p><h3>{project?.name ?? "No project selected"}</h3><select aria-label="Project" value={project?.id ?? ""} onChange={(e) => setProject(projects.find((item) => item.id === e.target.value) ?? null)}><option value="">Select project</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div><div className="actions"><button onClick={createProject} disabled={busy}>Create project</button><button onClick={triggerIncident} disabled={busy || !project}>Trigger demo incident</button></div></section>
+      <section className="card repository-panel"><div className="section-head"><div><p className="eyebrow">REPOSITORIES</p><h3>Repository intelligence</h3></div><span className="badge">READ-ONLY SYNC</span></div><div className="actions"><input aria-label="Repository URL" value={repositoryUrl} onChange={(e) => setRepositoryUrl(e.target.value)} placeholder="https://github.com/org/repository.git" /><button disabled={!repositoryUrl.trim() || !project} onClick={connectRepository}>Connect repository</button></div>{repositories.map((repository) => <div className="investigation-row" key={repository.id}><span><strong>{repository.url}</strong><small>{repository.status} {repository.last_commit_sha ? `· ${repository.last_commit_sha.slice(0, 8)}` : ""}</small></span><button onClick={() => syncRepository(repository.id)}>Sync</button></div>)}</section>
       <section id="incidents" className="card"><div className="section-head"><div><p className="eyebrow">INCIDENTS</p><h3>Operational signal</h3></div><span className="badge">LIVE API</span></div>{incidents.length === 0 ? <p className="muted">No incidents for this project yet. Trigger the demo failure to exercise telemetry and deduplication.</p> : <div className="incident-list">{incidents.map((incident) => <div className="incident" key={incident.id}><div><strong>{incident.title}</strong><p className="muted">{incident.severity} · {incident.status}</p></div><div className="actions"><button onClick={() => { loadInvestigation(incident.id); document.getElementById("investigation")?.scrollIntoView({ behavior: "smooth" }); }}>Investigate</button><select aria-label={`Status for ${incident.title}`} value={incident.status} onChange={(e) => updateIncident(incident.id, e.target.value)}><option>open</option><option>investigating</option><option>resolved</option><option>reopened</option></select></div></div>)}</div>}</section>
       <section id="investigation" className="grid"><article className="card"><p className="eyebrow">TIMELINE</p>{timeline.length === 0 ? <p className="muted">Select Investigate on an incident.</p> : timeline.map((entry) => <div className="investigation-row" key={`${entry.source}-${entry.id}`}><strong>{entry.event_type}</strong><span className="muted">{new Date(entry.occurred_at).toLocaleString()}</span></div>)}</article><article className="card"><p className="eyebrow">EVIDENCE</p>{evidence.length === 0 ? <p className="muted">No evidence selected.</p> : evidence.map((item) => <div className="investigation-row" key={item.id}><strong>{item.source_reference}</strong><span className="muted">{item.content_hash.slice(0, 12)}…</span></div>)}<input aria-label="Evidence source" value={evidenceSource} onChange={(e) => setEvidenceSource(e.target.value)} placeholder="Source type" /><input aria-label="Evidence reference" value={evidenceReference} onChange={(e) => setEvidenceReference(e.target.value)} placeholder="Source reference" /><textarea aria-label="Evidence content" value={evidenceContent} onChange={(e) => setEvidenceContent(e.target.value)} placeholder="Evidence summary" /><button disabled={!investigatedIncidentId || !evidenceReference.trim() || !evidenceContent.trim()} onClick={addEvidence}>Add evidence</button></article><article className="card"><p className="eyebrow">NOTES & ASSIGNMENT</p>{notes.map((note) => <div className="investigation-row" key={note.id}><span>{note.body}</span></div>)}<textarea aria-label="Investigation note" value={noteBody} onChange={(e) => setNoteBody(e.target.value)} placeholder="Add an investigation note" /><button disabled={!noteBody.trim() || !investigatedIncidentId} onClick={() => addNote(investigatedIncidentId)}>Add note</button><input aria-label="Assignee user ID" value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)} placeholder="Assignee user UUID (admin)" /><button disabled={!assigneeId.trim() || !investigatedIncidentId} onClick={assignIncident}>Assign incident</button></article></section>
+      <section className="card"><div className="section-head"><div><p className="eyebrow">REMEDIATION PLANS</p><h3>Evidence-backed change proposals</h3></div><span className="badge">APPROVAL REQUIRED</span></div>{plans.length === 0 ? <p className="muted">Select Investigate to load plans for an incident.</p> : plans.map((plan) => <div className="investigation-row" key={plan.id}><span><strong>{plan.title}</strong><small>{plan.status} · {plan.risk} risk · {Math.round(plan.confidence * 100)}% confidence</small></span></div>)}</section>
     </>}
     {message && <p className="notice">{message}</p>}<footer>SentinelForge AI <span>•</span> Local development mode</footer>
   </main>;

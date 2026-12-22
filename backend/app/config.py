@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
     evidence_retention_days: int = 90
+    repository_secret_provider: str = "external"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")

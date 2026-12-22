@@ -130,6 +130,55 @@ def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
 
 
 @pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_repository_sync_context_and_remediation_plan(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main, "sync_repository", lambda *args, **kwargs: {"commit_sha": "abc123", "metadata": {"files": [{"path": "services/checkout/pool.py", "language": "python"}], "file_count": 1, "excluded_count": 2, "languages": {"python": 1}, "frameworks": ["pyproject.toml"], "services": ["checkout"], "workspace_destroyed": True}})
+    email = f"repo-test-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Repository Org"})
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        project_response = client.post("/api/v1/projects", headers=headers, json={"name": "Repository Project", "organization_id": str(organization_id)})
+        assert project_response.status_code == 201
+        project_id = project_response.json()["id"]; project_ids.append(project_id)
+        repository = client.post(f"/api/v1/projects/{project_id}/repositories", headers=headers, json={"url": "https://github.com/example/checkout.git", "credentials_secret_ref": "secret://git/checkout"})
+        assert repository.status_code == 201 and repository.json()["credentials_configured"] is True
+        sync = client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=headers)
+        assert sync.status_code == 202 and sync.json()["status"] == "completed" and sync.json()["commit_sha"] == "abc123"
+        incident = client.post(f"/api/v1/projects/{project_id}/incidents", headers=headers, json={"title": "checkout pool failure", "fingerprint": f"repo-{uuid4().hex}"})
+        assert incident.status_code == 201
+        incident_id = incident.json()["id"]
+        evidence = client.post(f"/api/v1/incidents/{incident_id}/evidence", headers=headers, json={"source_type": "trace", "source_reference": "pool.py", "content": {"message": "pool failure"}})
+        assert evidence.status_code == 201
+        context = client.get(f"/api/v1/incidents/{incident_id}/repository-context", headers=headers)
+        assert context.status_code == 200 and context.json()["candidates"][0]["path"] == "services/checkout/pool.py"
+        plan = client.post(f"/api/v1/incidents/{incident_id}/remediation-plans", headers=headers, json={"title": "Increase pool safety", "summary": "Add guarded pool sizing", "repository_id": repository.json()["id"], "test_strategy": "Run pool tests", "rollback_strategy": "Revert commit", "confidence": 0.75, "evidence_ids": [evidence.json()["id"]]})
+        assert plan.status_code == 201 and plan.json()["status"] == "draft"
+        assert client.patch(f"/api/v1/remediation-plans/{plan.json()['id']}/status", headers=headers, json={"status": "approved"}).status_code == 200
+    finally:
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            if user:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user.id))
+                if organization_id:
+                    db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.id.in_(project_ids)))
+                db.delete(user)
+            if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"

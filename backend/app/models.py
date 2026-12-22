@@ -245,6 +245,7 @@ class Repository(Timestamped, Base):
     status: Mapped[str] = mapped_column(String(30), default="connected", nullable=False)
     last_commit_sha: Mapped[str | None] = mapped_column(String(80))
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    credentials_secret_ref: Mapped[str | None] = mapped_column(String(255))
 
 
 class RepositorySnapshot(Timestamped, Base):
