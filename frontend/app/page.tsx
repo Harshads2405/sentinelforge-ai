@@ -10,6 +10,9 @@ type TimelineEntry = { id: string; event_type: string; source: string; summary: 
 type Note = { id: string; body: string; author_user_id: string; created_at: string };
 type Repository = { id: string; url: string; status: string; last_commit_sha?: string; credentials_configured?: boolean };
 type RemediationPlan = { id: string; title: string; summary: string; status: string; risk: string; confidence: number };
+type AnalysisRun = { id: string; incident_id: string; status: string; provider: string; model: string; result?: Record<string, unknown>; error?: string };
+type RemediationProposal = { id: string; incident_id: string; status: string; base_commit_sha: string; patch_digest: string; candidate_paths: string[]; patch_diff: string; rationale: string; test_strategy: string; rollback_strategy: string; risk: string; confidence: number; approval_digest?: string | null };
+type RemediationExecution = { id: string; proposal_id: string; status: string; command: string; exit_code?: number | null; stdout: string; stderr: string; workspace_metadata: Record<string, unknown> };
 
 async function request(path: string, options: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
@@ -41,6 +44,10 @@ export default function Home() {
   const [repositoryUrl, setRepositoryUrl] = useState("");
   const [planTitle, setPlanTitle] = useState("");
   const [planSummary, setPlanSummary] = useState("");
+  const [analysisRun, setAnalysisRun] = useState<AnalysisRun | null>(null);
+  const [proposal, setProposal] = useState<RemediationProposal | null>(null);
+  const [execution, setExecution] = useState<RemediationExecution | null>(null);
+  const [executionProfile, setExecutionProfile] = useState("python_compile");
   const [busy, setBusy] = useState(false);
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
 
@@ -61,6 +68,7 @@ export default function Home() {
   }
   async function loadInvestigation(incidentId: string) {
     setInvestigatedIncidentId(incidentId);
+    setAnalysisRun(null); setProposal(null); setExecution(null);
     const [evidenceResult, timelineResult, notesResult] = await Promise.all([
       request(`/incidents/${incidentId}/evidence`, { headers: authHeaders }),
       request(`/incidents/${incidentId}/timeline`, { headers: authHeaders }),
@@ -130,6 +138,32 @@ export default function Home() {
     try { const result = await request(`/remediation-plans/${planId}/status`, { method: "PATCH", headers: authHeaders, body: JSON.stringify({ status }) }); setPlans((items) => items.map((item) => item.id === planId ? { ...item, status: result.status } : item)); setMessage(`Plan ${status}.`); }
     catch (error) { setMessage(error instanceof Error ? error.message : "Plan status update failed"); }
   }
+  async function analyzeIncident() {
+    if (!investigatedIncidentId) return;
+    setBusy(true);
+    try { const result = await request(`/incidents/${investigatedIncidentId}/remediation/analyze`, { method: "POST", headers: authHeaders }); setAnalysisRun(result); setProposal(null); setExecution(null); setMessage("Incident analysis completed."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Incident analysis failed"); }
+    finally { setBusy(false); }
+  }
+  async function generateProposal() {
+    if (!analysisRun) return;
+    setBusy(true);
+    try { const created = await request(`/analysis-runs/${analysisRun.id}/proposal`, { method: "POST", headers: authHeaders }); const detail = await request(`/remediation-proposals/${created.id}`, { headers: authHeaders }); setProposal(detail); setMessage("Commit-bound remediation proposal created."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Proposal generation failed"); }
+    finally { setBusy(false); }
+  }
+  async function updateProposalStatus(status: string) {
+    if (!proposal) return;
+    try { await request(`/remediation-proposals/${proposal.id}/status`, { method: "PATCH", headers: authHeaders, body: JSON.stringify({ status }) }); const detail = await request(`/remediation-proposals/${proposal.id}`, { headers: authHeaders }); setProposal(detail); setMessage(`Proposal ${status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Proposal approval failed"); }
+  }
+  async function executeProposal() {
+    if (!proposal) return;
+    setBusy(true);
+    try { const result = await request(`/remediation-proposals/${proposal.id}/execute`, { method: "POST", headers: authHeaders, body: JSON.stringify({ test_profile: executionProfile, timeout_seconds: 300 }) }); setExecution(result); setMessage(`Validation ${result.status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Validation execution failed"); }
+    finally { setBusy(false); }
+  }
 
   return <main className="shell">
     <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 3 INVESTIGATIONS</span></header>
@@ -142,6 +176,7 @@ export default function Home() {
       <section id="incidents" className="card"><div className="section-head"><div><p className="eyebrow">INCIDENTS</p><h3>Operational signal</h3></div><span className="badge">LIVE API</span></div>{incidents.length === 0 ? <p className="muted">No incidents for this project yet. Trigger the demo failure to exercise telemetry and deduplication.</p> : <div className="incident-list">{incidents.map((incident) => <div className="incident" key={incident.id}><div><strong>{incident.title}</strong><p className="muted">{incident.severity} · {incident.status}</p></div><div className="actions"><button onClick={() => { loadInvestigation(incident.id); document.getElementById("investigation")?.scrollIntoView({ behavior: "smooth" }); }}>Investigate</button><select aria-label={`Status for ${incident.title}`} value={incident.status} onChange={(e) => updateIncident(incident.id, e.target.value)}><option>open</option><option>investigating</option><option>resolved</option><option>reopened</option></select></div></div>)}</div>}</section>
       <section id="investigation" className="grid"><article className="card"><p className="eyebrow">TIMELINE</p>{timeline.length === 0 ? <p className="muted">Select Investigate on an incident.</p> : timeline.map((entry) => <div className="investigation-row" key={`${entry.source}-${entry.id}`}><strong>{entry.event_type}</strong><span className="muted">{new Date(entry.occurred_at).toLocaleString()}</span></div>)}</article><article className="card"><p className="eyebrow">EVIDENCE</p>{evidence.length === 0 ? <p className="muted">No evidence selected.</p> : evidence.map((item) => <div className="investigation-row" key={item.id}><strong>{item.source_reference}</strong><span className="muted">{item.content_hash.slice(0, 12)}…</span></div>)}<input aria-label="Evidence source" value={evidenceSource} onChange={(e) => setEvidenceSource(e.target.value)} placeholder="Source type" /><input aria-label="Evidence reference" value={evidenceReference} onChange={(e) => setEvidenceReference(e.target.value)} placeholder="Source reference" /><textarea aria-label="Evidence content" value={evidenceContent} onChange={(e) => setEvidenceContent(e.target.value)} placeholder="Evidence summary" /><button disabled={!investigatedIncidentId || !evidenceReference.trim() || !evidenceContent.trim()} onClick={addEvidence}>Add evidence</button></article><article className="card"><p className="eyebrow">NOTES & ASSIGNMENT</p>{notes.map((note) => <div className="investigation-row" key={note.id}><span>{note.body}</span></div>)}<textarea aria-label="Investigation note" value={noteBody} onChange={(e) => setNoteBody(e.target.value)} placeholder="Add an investigation note" /><button disabled={!noteBody.trim() || !investigatedIncidentId} onClick={() => addNote(investigatedIncidentId)}>Add note</button><input aria-label="Assignee user ID" value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)} placeholder="Assignee user UUID (admin)" /><button disabled={!assigneeId.trim() || !investigatedIncidentId} onClick={assignIncident}>Assign incident</button></article></section>
       <section className="card"><div className="section-head"><div><p className="eyebrow">REMEDIATION PLANS</p><h3>Evidence-backed change proposals</h3></div><span className="badge">APPROVAL REQUIRED</span></div>{plans.length === 0 ? <p className="muted">Select Investigate to load plans for an incident.</p> : plans.map((plan) => <div className="investigation-row" key={plan.id}><span><strong>{plan.title}</strong><small>{plan.status} · {plan.risk} risk · {Math.round(plan.confidence * 100)}% confidence</small></span><select aria-label={`Plan status for ${plan.title}`} value={plan.status} onChange={(e) => updatePlanStatus(plan.id, e.target.value)}><option>draft</option><option>review</option><option>approved</option><option>rejected</option><option>superseded</option></select></div>)}<div className="plan-form"><input aria-label="Remediation plan title" value={planTitle} onChange={(e) => setPlanTitle(e.target.value)} placeholder="Plan title" /><textarea aria-label="Remediation plan summary" value={planSummary} onChange={(e) => setPlanSummary(e.target.value)} placeholder="Proposed change summary" /><button disabled={!investigatedIncidentId || !planTitle.trim() || !planSummary.trim()} onClick={createPlan}>Create plan for review</button></div></section>
+      <section className="card remediation-intelligence"><div className="section-head"><div><p className="eyebrow">AI REMEDIATION</p><h3>Analyze, review, validate</h3></div><span className="badge">APPROVAL-BOUND</span></div><div className="actions"><button disabled={!investigatedIncidentId || busy} onClick={analyzeIncident}>Analyze selected incident</button>{analysisRun && analysisRun.status === "completed" && <button disabled={busy || Boolean(proposal)} onClick={generateProposal}>Generate commit-bound proposal</button>}</div>{analysisRun && <div className="analysis-summary"><small>{analysisRun.status} · {analysisRun.provider} · {analysisRun.model}</small><strong>{String(analysisRun.result?.summary ?? "Analysis completed")}</strong><p className="muted">{String(analysisRun.result?.root_cause ?? "Review the generated result below.")}</p></div>}{proposal && <div className="proposal-review"><div className="investigation-row"><span><strong>Proposal {proposal.status}</strong><small>Base commit {proposal.base_commit_sha.slice(0, 12)} · {Math.round(proposal.confidence * 100)}% confidence · {proposal.risk} risk</small></span><div className="actions">{proposal.status === "draft" && <button onClick={() => updateProposalStatus("review")}>Submit for review</button>}{proposal.status === "review" && <><button onClick={() => updateProposalStatus("approved")}>Approve</button><button onClick={() => updateProposalStatus("rejected")}>Reject</button></>}{proposal.status === "approved" && <><select aria-label="Validation profile" value={executionProfile} onChange={(e) => setExecutionProfile(e.target.value)}><option value="python_compile">Python compile</option><option value="python_pytest">Python tests</option><option value="node_test">Node tests</option></select><button disabled={busy} onClick={executeProposal}>Run validation</button></>}</div></div><p><strong>Candidate files:</strong> {proposal.candidate_paths.join(", ")}</p><p className="muted">{proposal.rationale}</p><pre className="diff-view">{proposal.patch_diff}</pre><div className="strategy-grid"><div><small>TEST STRATEGY</small><p>{proposal.test_strategy}</p></div><div><small>ROLLBACK STRATEGY</small><p>{proposal.rollback_strategy}</p></div></div></div>}{execution && <div className={`execution-result ${execution.status}`}><strong>Validation {execution.status}</strong><small>{execution.command} · exit code {execution.exit_code ?? "timeout"}</small><pre>{execution.stdout || execution.stderr || "No output"}</pre></div>}</section>
     </>}
     {message && <p className="notice">{message}</p>}<footer>SentinelForge AI <span>•</span> Local development mode</footer>
   </main>;
