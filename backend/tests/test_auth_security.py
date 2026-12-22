@@ -222,8 +222,8 @@ def test_repository_cross_project_isolation(monkeypatch):
         project_ids.append(project_id)
         repository = first_client.post(f"/api/v1/projects/{project_id}/repositories", headers=first_headers, json={"url": "https://github.com/example/private.git"})
         assert repository.status_code == 201
-        assert second_client.get(f"/api/v1/projects/{project_id}/repositories", headers=second_headers).status_code == 404
-        assert second_client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=second_headers).status_code == 404
+        assert second_client.get(f"/api/v1/projects/{project_id}/repositories", headers=second_headers).status_code == 403
+        assert second_client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=second_headers).status_code == 403
     finally:
         with SessionLocal() as db:
             for user_id in user_ids:
