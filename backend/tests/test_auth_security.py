@@ -28,6 +28,8 @@ def test_rate_limit_uses_local_fallback(monkeypatch):
     monkeypatch.setattr(main.redis, "Redis", FailingRedis)
     main._local_rate_limits.clear()
     assert main._rate_limit("fallback-test", 2, 60) is True
+    assert main._rate_limit("fallback-test", 2, 60) is True
+    assert main._rate_limit("fallback-test", 2, 60) is False
 
 
 def test_repository_secret_provider_returns_only_configured_token(monkeypatch):
@@ -94,10 +96,6 @@ def test_incident_analysis_persists_redacted_run(monkeypatch):
                 if organization:
                     db.delete(organization)
             db.commit()
-    assert main._rate_limit("fallback-test", 2, 60) is True
-    assert main._rate_limit("fallback-test", 2, 60) is False
-
-
 def test_rate_limit_uses_redis(monkeypatch):
     class FakeRedis:
         count = 0
