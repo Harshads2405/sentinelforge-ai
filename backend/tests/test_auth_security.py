@@ -41,6 +41,59 @@ def test_repository_secret_provider_rejects_unconfigured_reference(monkeypatch):
     with pytest.raises(main.HTTPException) as error:
         main._resolve_repository_secret("secret://git/checkout")
     assert error.value.status_code == 503
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_incident_analysis_persists_redacted_run(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    seen_context = {}
+
+    def fake_analysis(context):
+        seen_context.update(context)
+        return {"summary": "Pool exhaustion identified", "root_cause": "Unsafe pool sizing", "confidence": 0.8}
+
+    monkeypatch.setattr(main, "generate_incident_analysis", fake_analysis)
+    email = f"analysis-test-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Analysis Org"})
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        project = client.post("/api/v1/projects", headers=headers, json={"name": "Analysis Project", "organization_id": str(organization_id)})
+        assert project.status_code == 201
+        project_id = project.json()["id"]; project_ids.append(project_id)
+        incident = client.post(f"/api/v1/projects/{project_id}/incidents", headers=headers, json={"title": "Checkout pool failure", "fingerprint": f"analysis-{uuid4().hex}"})
+        assert incident.status_code == 201
+        evidence = client.post(f"/api/v1/incidents/{incident.json()['id']}/evidence", headers=headers, json={"source_type": "trace", "source_reference": "pool.py", "content": {"message": "failure", "api_key": "must-not-reach-model"}})
+        assert evidence.status_code == 201
+        run = client.post(f"/api/v1/incidents/{incident.json()['id']}/remediation/analyze", headers=headers)
+        assert run.status_code == 201 and run.json()["status"] == "completed"
+        assert seen_context["evidence"][0]["content"]["api_key"] == "[REDACTED]"
+        fetched = client.get(f"/api/v1/analysis-runs/{run.json()['id']}", headers=headers)
+        assert fetched.status_code == 200 and fetched.json()["result"]["confidence"] == 0.8
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert "remediation.analysis.completed" in actions
+    finally:
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            if user:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user.id))
+                if organization_id:
+                    db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.id.in_(project_ids)))
+                db.delete(user)
+            if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
     assert main._rate_limit("fallback-test", 2, 60) is True
     assert main._rate_limit("fallback-test", 2, 60) is False
 

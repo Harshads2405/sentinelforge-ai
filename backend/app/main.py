@@ -19,7 +19,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .analysis_service import build_incident_context, generate_incident_analysis
 from .repository_indexer import RepositorySyncError, sync_repository
 
 try:
@@ -173,6 +174,16 @@ class RemediationPlanCreate(BaseModel):
 
 class RemediationStatusChange(BaseModel):
     status: str = Field(pattern="^(draft|review|approved|rejected|superseded)$")
+
+class AnalysisRunResponse(BaseModel):
+    id: str
+    incident_id: str
+    status: str
+    provider: str
+    model: str
+    input_hash: str
+    result: dict | None = None
+    error: str | None = None
 
 def _audit(db: Session, user_id, organization_id, action: str, outcome: str, request_id: str | None = None, details: dict | None = None, project_id=None, target_type: str | None = None, target_id: str | None = None):
     if organization_id:
@@ -874,6 +885,38 @@ def update_remediation_status(plan_id: str, payload: RemediationStatusChange, us
     _audit(db, user.id, project.organization_id, "remediation.plan.status_updated", "success", details={"plan_id": str(plan.id), "status": payload.status}, project_id=project.id, target_type="remediation_plan", target_id=str(plan.id))
     db.commit()
     return {"id": str(plan.id), "status": plan.status}
+
+@app.post("/api/v1/incidents/{incident_id}/remediation/analyze", status_code=201, tags=["remediation"])
+def analyze_incident(incident_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER))
+    context = build_incident_context(db, incident)
+    input_hash = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
+    snapshot_id = context.get("repository", {}).get("snapshot_id")
+    run = AnalysisRun(project_id=project.id, incident_id=incident.id, repository_snapshot_id=snapshot_id, requested_by_user_id=user.id, provider="ollama", model=settings.ollama_model, status="running", input_hash=input_hash, context_metadata={"evidence_count": len(context.get("evidence", [])), "timeline_count": len(context.get("timeline", [])), "has_repository_snapshot": bool(snapshot_id)}, started_at=datetime.now(timezone.utc))
+    db.add(run)
+    db.flush()
+    try:
+        run.result = generate_incident_analysis(context)
+        run.status = "completed"
+        run.completed_at = datetime.now(timezone.utc)
+        _audit(db, user.id, project.organization_id, "remediation.analysis.completed", "success", request_id=request.headers.get("x-request-id"), details={"analysis_run_id": str(run.id), "input_hash": input_hash}, project_id=project.id, target_type="analysis_run", target_id=str(run.id))
+        db.commit()
+    except Exception as error:
+        run.status = "failed"
+        run.error_message = f"{type(error).__name__}: analysis provider failed"
+        run.completed_at = datetime.now(timezone.utc)
+        _audit(db, user.id, project.organization_id, "remediation.analysis.failed", "failure", request_id=request.headers.get("x-request-id"), details={"analysis_run_id": str(run.id), "input_hash": input_hash}, project_id=project.id, target_type="analysis_run", target_id=str(run.id))
+        db.commit()
+        raise HTTPException(status_code=502, detail="Analysis provider unavailable")
+    return {"id": str(run.id), "incident_id": str(incident.id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": run.result, "error": run.error_message}
+
+@app.get("/api/v1/analysis-runs/{run_id}", tags=["remediation"])
+def get_analysis_run(run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    run = db.get(AnalysisRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Analysis run not found")
+    _project_access(db, user, str(run.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    return {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": run.result, "error": run.error_message, "started_at": run.started_at, "completed_at": run.completed_at}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
