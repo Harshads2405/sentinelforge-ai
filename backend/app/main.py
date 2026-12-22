@@ -215,15 +215,30 @@ def _api_key_hash(value: str) -> str:
 def _resolve_repository_secret(secret_ref: str | None) -> str | None:
     if not secret_ref:
         return None
+
+    def extract_token(secret_value: str | None) -> str | None:
+        if not secret_value:
+            return None
+        try:
+            decoded = json.loads(secret_value)
+        except json.JSONDecodeError:
+            return secret_value
+        if isinstance(decoded, dict):
+            for key in ("token", "access_token", "password", "secret"):
+                candidate = decoded.get(key)
+                if isinstance(candidate, str) and candidate:
+                    return candidate
+        return None
+
     if settings.repository_secret_provider == "aws_secrets_manager":
         try:
             import boto3
             value = boto3.client("secretsmanager").get_secret_value(SecretId=secret_ref).get("SecretString")
-            return value
+            return extract_token(value)
         except Exception as error:
             raise HTTPException(status_code=503, detail=f"Repository secret provider unavailable: {type(error).__name__}")
     if settings.repository_secret_provider == "environment" and secret_ref.startswith("env://"):
-        return os.environ.get(secret_ref.removeprefix("env://"))
+        return extract_token(os.environ.get(secret_ref.removeprefix("env://")))
     raise HTTPException(status_code=503, detail="Repository credentials require a configured external secret provider")
 
 def _telemetry_principal(project_id: str, authorization: str | None, x_api_key: str | None, db: Session):
@@ -787,7 +802,7 @@ def request_repository_sync(repository_id: str, user: User = Depends(current_use
         snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="unknown", status="failed", snapshot_metadata={"source": "controlled_sync"}, error_message=str(error)[:1000])
         repository.status = "sync_failed"
     db.add(snapshot); db.flush()
-    _audit(db, user.id, project.organization_id, "repository.sync.requested", "success", details={"repository_id": str(repository.id), "snapshot_id": str(snapshot.id)}, project_id=project.id, target_type="repository_snapshot", target_id=str(snapshot.id))
+    _audit(db, user.id, project.organization_id, "repository.sync.requested", "success" if snapshot.status == "completed" else "failure", details={"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status}, project_id=project.id, target_type="repository_snapshot", target_id=str(snapshot.id))
     db.commit()
     return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status, "commit_sha": snapshot.commit_sha, "metadata": snapshot.snapshot_metadata, "error": snapshot.error_message}
 
@@ -796,13 +811,33 @@ def incident_repository_context(incident_id: str, user: User = Depends(current_u
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     repositories = db.scalars(select(Repository).where(Repository.project_id == project.id)).all()
     snapshots = db.scalars(select(RepositorySnapshot).where(RepositorySnapshot.project_id == project.id, RepositorySnapshot.status == "completed").order_by(RepositorySnapshot.created_at.desc())).all()
-    candidates = []
+    evidence_sources = [evidence.source_reference.lower() for evidence in db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id)).all()]
+    title_tokens = {token for token in re.findall(r"[a-z0-9_./-]+", incident.title.lower()) if len(token) > 3}
+    candidates_by_path = {}
     for item in snapshots:
-        for evidence in db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id)).all():
-            source = evidence.source_reference.lower()
-            for file in item.snapshot_metadata.get("files", []):
-                if source in file.get("path", "").lower() or any(token in file.get("path", "").lower() for token in incident.title.lower().split() if len(token) > 4):
-                    candidates.append({"path": file["path"], "repository_id": str(item.repository_id), "reason": "evidence or incident-title correlation", "confidence": 0.75})
+        services = {str(service).lower() for service in item.snapshot_metadata.get("services", [])}
+        for file in item.snapshot_metadata.get("files", []):
+            path = str(file.get("path", ""))
+            lowered_path = path.lower()
+            score = 0.0
+            reasons = []
+            if any(source and (source in lowered_path or Path(source).name in lowered_path) for source in evidence_sources):
+                score += 0.75
+                reasons.append("evidence source")
+            matching_tokens = [token for token in title_tokens if token in lowered_path]
+            if matching_tokens:
+                score += min(0.2, 0.1 * len(matching_tokens))
+                reasons.append("incident title")
+            if any(service and service in lowered_path for service in services):
+                score += 0.1
+                reasons.append("service metadata")
+            if score:
+                key = (str(item.repository_id), path)
+                candidate = {"path": path, "repository_id": str(item.repository_id), "reason": ", ".join(reasons), "confidence": round(min(score, 0.99), 2)}
+                previous = candidates_by_path.get(key)
+                if not previous or candidate["confidence"] > previous["confidence"]:
+                    candidates_by_path[key] = candidate
+    candidates = sorted(candidates_by_path.values(), key=lambda candidate: candidate["confidence"], reverse=True)
     return {"incident_id": str(incident.id), "repositories": [{"id": str(item.id), "url": item.url, "status": item.status, "last_commit_sha": item.last_commit_sha, "credentials_configured": bool(item.credentials_secret_ref)} for item in repositories], "candidates": candidates[:50]}
 
 @app.post("/api/v1/incidents/{incident_id}/remediation-plans", status_code=201, tags=["remediation"])

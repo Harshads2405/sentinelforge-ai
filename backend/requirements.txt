@@ -14,3 +14,4 @@ opentelemetry-api==1.46.1
 opentelemetry-sdk==1.46.1
 opentelemetry-instrumentation-fastapi==0.67b1
 opentelemetry-exporter-otlp==1.46.1
+boto3==1.37.38

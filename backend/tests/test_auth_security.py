@@ -28,6 +28,19 @@ def test_rate_limit_uses_local_fallback(monkeypatch):
     monkeypatch.setattr(main.redis, "Redis", FailingRedis)
     main._local_rate_limits.clear()
     assert main._rate_limit("fallback-test", 2, 60) is True
+
+
+def test_repository_secret_provider_returns_only_configured_token(monkeypatch):
+    monkeypatch.setattr(main.settings, "repository_secret_provider", "environment")
+    monkeypatch.setenv("SENTINELFORGE_GIT_SECRET", '{"token":"repo-token-value","username":"ignored"}')
+    assert main._resolve_repository_secret("env://SENTINELFORGE_GIT_SECRET") == "repo-token-value"
+
+
+def test_repository_secret_provider_rejects_unconfigured_reference(monkeypatch):
+    monkeypatch.setattr(main.settings, "repository_secret_provider", "external")
+    with pytest.raises(main.HTTPException) as error:
+        main._resolve_repository_secret("secret://git/checkout")
+    assert error.value.status_code == 503
     assert main._rate_limit("fallback-test", 2, 60) is True
     assert main._rate_limit("fallback-test", 2, 60) is False
 
@@ -173,6 +186,56 @@ def test_repository_sync_context_and_remediation_plan(monkeypatch):
                 db.execute(delete(Project).where(Project.id.in_(project_ids)))
                 db.delete(user)
             if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_repository_cross_project_isolation(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    first_email = f"repo-owner-{uuid4().hex[:8]}@example.com"
+    second_email = f"repo-other-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    first_client = TestClient(main.app)
+    second_client = TestClient(main.app)
+    organization_ids = []
+    project_ids = []
+    user_ids = []
+    try:
+        first = first_client.post("/api/v1/auth/register", json={"email": first_email, "password": password, "organization_name": "Repository Owner Org"})
+        second = second_client.post("/api/v1/auth/register", json={"email": second_email, "password": password, "organization_name": "Repository Other Org"})
+        assert first.status_code == 201 and second.status_code == 201
+        first_headers = {"Authorization": f"Bearer {first.json()['access_token']}"}
+        second_headers = {"Authorization": f"Bearer {second.json()['access_token']}"}
+        with SessionLocal() as db:
+            first_user = db.scalar(select(User).where(User.email_normalized == first_email))
+            second_user = db.scalar(select(User).where(User.email_normalized == second_email))
+            first_org = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == first_user.id))
+            second_org = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == second_user.id))
+            user_ids.extend([first_user.id, second_user.id])
+            organization_ids.extend([first_org, second_org])
+        project = first_client.post("/api/v1/projects", headers=first_headers, json={"name": "Private Repository Project", "organization_id": str(first_org)})
+        assert project.status_code == 201
+        project_id = project.json()["id"]
+        project_ids.append(project_id)
+        repository = first_client.post(f"/api/v1/projects/{project_id}/repositories", headers=first_headers, json={"url": "https://github.com/example/private.git"})
+        assert repository.status_code == 201
+        assert second_client.get(f"/api/v1/projects/{project_id}/repositories", headers=second_headers).status_code == 404
+        assert second_client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=second_headers).status_code == 404
+    finally:
+        with SessionLocal() as db:
+            for user_id in user_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            for organization_id in organization_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+            db.execute(delete(Project).where(Project.id.in_(project_ids)))
+            for user_id in user_ids:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            for organization_id in organization_ids:
                 organization = db.get(Organization, organization_id)
                 if organization:
                     db.delete(organization)
