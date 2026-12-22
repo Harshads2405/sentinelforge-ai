@@ -995,10 +995,10 @@ def update_remediation_proposal_status(proposal_id: str, payload: RemediationSta
     elif payload.status in {"approved", "rejected"}:
         if role not in {Role.ADMIN, Role.REVIEWER}:
             raise HTTPException(status_code=403, detail="Only reviewers or administrators can decide a proposal")
-        if proposal.status != "review":
-            raise HTTPException(status_code=409, detail="Proposal must be in review before a decision")
         if proposal.created_by_user_id == user.id:
             raise HTTPException(status_code=403, detail="Proposal authors cannot approve or reject their own proposal")
+        if proposal.status != "review":
+            raise HTTPException(status_code=409, detail="Proposal must be in review before a decision")
     elif payload.status == "draft" and role != Role.ADMIN:
         raise HTTPException(status_code=403, detail="Only administrators can return a proposal to draft")
     else:
