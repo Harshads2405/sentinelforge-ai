@@ -6,8 +6,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, text
 
 from app import main
+from app import execution_service
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, Repository, RepositorySnapshot, Service, User
+from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -43,6 +44,12 @@ def test_repository_secret_provider_rejects_unconfigured_reference(monkeypatch):
     with pytest.raises(main.HTTPException) as error:
         main._resolve_repository_secret("secret://git/checkout")
     assert error.value.status_code == 503
+
+
+def test_validation_execution_rejects_non_allowlisted_profile():
+    with pytest.raises(execution_service.ValidationExecutionError):
+        execution_service.run_validation("https://github.com/example/repository.git", "main", "commit", "diff", "arbitrary_shell", 30)
+    assert set(execution_service.allowed_test_profiles()) == {"node_test", "python_compile", "python_pytest"}
 
 
 @pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
@@ -352,8 +359,26 @@ def test_proposal_approval_requires_review_and_independent_reviewer(monkeypatch)
         reviewer_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         approved = reviewer_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=reviewer_headers, json={"status": "approved"})
         assert approved.status_code == 200 and len(approved.json()["approval_digest"]) == 64
+        approval_digest = approved.json()["approval_digest"]
+        with SessionLocal() as db:
+            stored_proposal = db.get(RemediationProposal, proposal_id)
+            stored_proposal.approval_digest = "tampered"
+            db.commit()
+        assert admin_client.post(f"/api/v1/remediation-proposals/{proposal_id}/execute", headers=admin_headers, json={"test_profile": "python_compile", "timeout_seconds": 30}).status_code == 409
+        with SessionLocal() as db:
+            stored_proposal = db.get(RemediationProposal, proposal_id)
+            stored_proposal.approval_digest = approval_digest
+            db.commit()
+        monkeypatch.setattr(main, "run_validation", lambda *args, **kwargs: {"status": "passed", "exit_code": 0, "stdout": "PASS", "stderr": "", "command": "python_compile", "workspace_metadata": {"workspace_destroyed": True}})
+        execution = admin_client.post(f"/api/v1/remediation-proposals/{proposal_id}/execute", headers=admin_headers, json={"test_profile": "python_compile", "timeout_seconds": 30})
+        assert execution.status_code == 201 and execution.json()["status"] == "passed"
+        execution_detail = admin_client.get(f"/api/v1/remediation-executions/{execution.json()['id']}", headers=admin_headers)
+        assert execution_detail.status_code == 200 and execution_detail.json()["workspace_metadata"]["workspace_destroyed"] is True
         detail = reviewer_client.get(f"/api/v1/remediation-proposals/{proposal_id}", headers=reviewer_headers)
         assert detail.status_code == 200 and detail.json()["approved_by_user_id"] == login.json()["user"]["id"]
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert "remediation.execution.completed" in actions
     finally:
         with SessionLocal() as db:
             for user_id in user_ids:

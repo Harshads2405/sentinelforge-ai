@@ -19,8 +19,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationPlan, RemediationProposal, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
+from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .repository_indexer import RepositorySyncError, sync_repository
 
 try:
@@ -174,6 +175,10 @@ class RemediationPlanCreate(BaseModel):
 
 class RemediationStatusChange(BaseModel):
     status: str = Field(pattern="^(draft|review|approved|rejected|superseded)$")
+
+class ValidationExecutionRequest(BaseModel):
+    test_profile: str = Field(default="python_compile", max_length=40)
+    timeout_seconds: int = Field(default=300, ge=5, le=600)
 
 class AnalysisRunResponse(BaseModel):
     id: str
@@ -1011,6 +1016,53 @@ def update_remediation_proposal_status(proposal_id: str, payload: RemediationSta
     _audit(db, user.id, project.organization_id, f"remediation.proposal.{payload.status}", "success", request_id=request.headers.get("x-request-id"), details={"proposal_id": str(proposal.id), "patch_digest": proposal.patch_digest, "approval_digest": proposal.approval_digest}, project_id=project.id, target_type="remediation_proposal", target_id=str(proposal.id))
     db.commit()
     return {"id": str(proposal.id), "status": proposal.status, "approval_digest": proposal.approval_digest, "approved_by_user_id": str(proposal.approved_by_user_id) if proposal.approved_by_user_id else None}
+
+@app.post("/api/v1/remediation-proposals/{proposal_id}/execute", status_code=201, tags=["remediation"])
+def execute_remediation_proposal(proposal_id: str, payload: ValidationExecutionRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    proposal = db.get(RemediationProposal, proposal_id)
+    if not proposal:
+        raise HTTPException(status_code=404, detail="Remediation proposal not found")
+    project, _ = _project_access(db, user, str(proposal.project_id), _role_set(Role.ADMIN, Role.DEVELOPER))
+    if proposal.status != "approved" or not proposal.approval_digest or not proposal.approved_by_user_id:
+        raise HTTPException(status_code=409, detail="Only approved proposals can be executed")
+    approval_material = f"{proposal.id}:{proposal.patch_digest}:{proposal.base_commit_sha}:{proposal.approved_by_user_id}"
+    expected_digest = hashlib.sha256(approval_material.encode()).hexdigest()
+    if not secrets.compare_digest(expected_digest, proposal.approval_digest):
+        raise HTTPException(status_code=409, detail="Proposal approval digest is invalid")
+    if payload.test_profile not in allowed_test_profiles():
+        raise HTTPException(status_code=422, detail=f"Test profile is not allowlisted; choose one of {', '.join(allowed_test_profiles())}")
+    snapshot = db.get(RepositorySnapshot, proposal.repository_snapshot_id) if proposal.repository_snapshot_id else None
+    repository = db.get(Repository, snapshot.repository_id) if snapshot else None
+    if not snapshot or not repository or snapshot.status != "completed":
+        raise HTTPException(status_code=409, detail="A completed repository snapshot is required")
+    execution = RemediationExecution(project_id=project.id, incident_id=proposal.incident_id, remediation_plan_id=proposal.remediation_plan_id, proposal_id=proposal.id, approved_by_user_id=proposal.approved_by_user_id, executed_by_user_id=user.id, status="running", approval_digest=proposal.approval_digest, command=payload.test_profile, workspace_metadata={"phase": "validation", "workspace_destroyed": False}, started_at=datetime.now(timezone.utc))
+    db.add(execution); db.flush()
+    timeout_seconds = min(payload.timeout_seconds, settings.execution_max_timeout_seconds)
+    try:
+        result = run_validation(repository.url, repository.default_branch, proposal.base_commit_sha, proposal.patch_diff, payload.test_profile, timeout_seconds, _resolve_repository_secret(repository.credentials_secret_ref))
+        execution.status = result["status"]
+        execution.exit_code = result["exit_code"]
+        execution.stdout = result["stdout"]
+        execution.stderr = result["stderr"]
+        execution.command = result["command"]
+        execution.workspace_metadata = result["workspace_metadata"]
+    except (ValidationExecutionError, HTTPException) as error:
+        execution.status = "failed"
+        execution.stderr = f"{type(error).__name__}: validation execution failed"
+        execution.workspace_metadata = {"workspace_destroyed": True, "base_commit_sha": proposal.base_commit_sha}
+    execution.completed_at = datetime.now(timezone.utc)
+    outcome = "success" if execution.status == "passed" else "failure"
+    _audit(db, user.id, project.organization_id, "remediation.execution.completed", outcome, request_id=request.headers.get("x-request-id"), details={"execution_id": str(execution.id), "proposal_id": str(proposal.id), "status": execution.status, "test_profile": payload.test_profile}, project_id=project.id, target_type="remediation_execution", target_id=str(execution.id))
+    db.commit()
+    return {"id": str(execution.id), "proposal_id": str(proposal.id), "status": execution.status, "command": execution.command, "exit_code": execution.exit_code, "stdout": execution.stdout, "stderr": execution.stderr, "workspace_metadata": execution.workspace_metadata}
+
+@app.get("/api/v1/remediation-executions/{execution_id}", tags=["remediation"])
+def get_remediation_execution(execution_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    execution = db.get(RemediationExecution, execution_id)
+    if not execution:
+        raise HTTPException(status_code=404, detail="Remediation execution not found")
+    _project_access(db, user, str(execution.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    return {"id": str(execution.id), "proposal_id": str(execution.proposal_id) if execution.proposal_id else None, "status": execution.status, "command": execution.command, "exit_code": execution.exit_code, "stdout": execution.stdout, "stderr": execution.stderr, "workspace_metadata": execution.workspace_metadata, "started_at": execution.started_at, "completed_at": execution.completed_at}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
