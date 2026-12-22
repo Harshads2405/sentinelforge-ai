@@ -18,7 +18,8 @@ def redact(value):
     if isinstance(value, list):
         return [redact(item) for item in value]
     if isinstance(value, str):
-        return re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", value)
+        value = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", value)
+        return re.sub(r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\s*([:=])\s*[^\s,;]+", r"\1\2[REDACTED]", value)
     return value
 
 

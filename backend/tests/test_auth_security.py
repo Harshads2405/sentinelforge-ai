@@ -52,6 +52,25 @@ def test_validation_execution_rejects_non_allowlisted_profile():
     assert set(execution_service.allowed_test_profiles()) == {"node_test", "python_compile", "python_pytest"}
 
 
+def test_validation_execution_timeout_redacts_output(monkeypatch):
+    def fake_git(args, cwd=None, timeout=60, token=None):
+        if args[0] == "clone":
+            from pathlib import Path
+            Path(args[-1]).mkdir(parents=True, exist_ok=True)
+        return "commit-timeout" if args[0] == "rev-parse" else ""
+
+    def fake_run(*args, **kwargs):
+        raise execution_service.subprocess.TimeoutExpired(kwargs.get("args", args[0]), kwargs.get("timeout", 5), output="Bearer super-secret", stderr="token=super-secret")
+
+    monkeypatch.setattr(execution_service, "_run_git", fake_git)
+    monkeypatch.setattr(execution_service.subprocess, "run", fake_run)
+    result = execution_service.run_validation("https://github.com/example/repository.git", "main", "commit-timeout", "diff", "python_compile", 30)
+    assert result["status"] == "timed_out"
+    assert "super-secret" not in result["stdout"] + result["stderr"]
+    assert "[REDACTED]" in result["stdout"] + result["stderr"]
+    assert result["workspace_metadata"]["workspace_destroyed"] is True
+
+
 @pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
 def test_incident_analysis_persists_redacted_run(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
