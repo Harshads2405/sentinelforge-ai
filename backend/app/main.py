@@ -974,7 +974,43 @@ def get_remediation_proposal(proposal_id: str, user: User = Depends(current_user
     if not proposal:
         raise HTTPException(status_code=404, detail="Remediation proposal not found")
     _project_access(db, user, str(proposal.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
-    return {"id": str(proposal.id), "incident_id": str(proposal.incident_id), "status": proposal.status, "base_commit_sha": proposal.base_commit_sha, "patch_digest": proposal.patch_digest, "candidate_paths": proposal.candidate_paths, "patch_diff": proposal.patch_diff, "rationale": proposal.rationale, "test_strategy": proposal.test_strategy, "rollback_strategy": proposal.rollback_strategy, "risk": proposal.risk, "confidence": proposal.confidence}
+    return {"id": str(proposal.id), "incident_id": str(proposal.incident_id), "status": proposal.status, "base_commit_sha": proposal.base_commit_sha, "patch_digest": proposal.patch_digest, "candidate_paths": proposal.candidate_paths, "patch_diff": proposal.patch_diff, "rationale": proposal.rationale, "test_strategy": proposal.test_strategy, "rollback_strategy": proposal.rollback_strategy, "risk": proposal.risk, "confidence": proposal.confidence, "approved_by_user_id": str(proposal.approved_by_user_id) if proposal.approved_by_user_id else None, "approved_at": proposal.approved_at, "approval_digest": proposal.approval_digest}
+
+@app.patch("/api/v1/remediation-proposals/{proposal_id}/status", tags=["remediation"])
+def update_remediation_proposal_status(proposal_id: str, payload: RemediationStatusChange, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    proposal = db.get(RemediationProposal, proposal_id)
+    if not proposal:
+        raise HTTPException(status_code=404, detail="Remediation proposal not found")
+    project, role = _project_access(db, user, str(proposal.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
+    if proposal.status in {"approved", "rejected", "superseded"}:
+        raise HTTPException(status_code=409, detail="Proposal is already finalized")
+    if payload.status == "review":
+        if role not in {Role.ADMIN, Role.DEVELOPER} or proposal.status != "draft":
+            raise HTTPException(status_code=403, detail="Only the proposal author or an administrator can submit it for review")
+    elif payload.status in {"approved", "rejected"}:
+        if role not in {Role.ADMIN, Role.REVIEWER}:
+            raise HTTPException(status_code=403, detail="Only reviewers or administrators can decide a proposal")
+        if proposal.status != "review":
+            raise HTTPException(status_code=409, detail="Proposal must be in review before a decision")
+        if proposal.created_by_user_id == user.id:
+            raise HTTPException(status_code=403, detail="Proposal authors cannot approve or reject their own proposal")
+    elif payload.status == "draft" and role != Role.ADMIN:
+        raise HTTPException(status_code=403, detail="Only administrators can return a proposal to draft")
+    else:
+        raise HTTPException(status_code=403, detail="Invalid proposal status transition")
+    proposal.status = payload.status
+    if payload.status == "approved":
+        approval_material = f"{proposal.id}:{proposal.patch_digest}:{proposal.base_commit_sha}:{user.id}"
+        proposal.approval_digest = hashlib.sha256(approval_material.encode()).hexdigest()
+        proposal.approved_by_user_id = user.id
+        proposal.approved_at = datetime.now(timezone.utc)
+    else:
+        proposal.approval_digest = None
+        proposal.approved_by_user_id = None
+        proposal.approved_at = None
+    _audit(db, user.id, project.organization_id, f"remediation.proposal.{payload.status}", "success", request_id=request.headers.get("x-request-id"), details={"proposal_id": str(proposal.id), "patch_digest": proposal.patch_digest, "approval_digest": proposal.approval_digest}, project_id=project.id, target_type="remediation_proposal", target_id=str(proposal.id))
+    db.commit()
+    return {"id": str(proposal.id), "status": proposal.status, "approval_digest": proposal.approval_digest, "approved_by_user_id": str(proposal.approved_by_user_id) if proposal.approved_by_user_id else None}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:

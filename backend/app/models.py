@@ -317,6 +317,9 @@ class RemediationProposal(Timestamped, Base):
     risk: Mapped[str] = mapped_column(String(30), default="medium", nullable=False)
     confidence: Mapped[float] = mapped_column(nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False)
+    approved_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approval_digest: Mapped[str | None] = mapped_column(String(64))
 
 
 class RemediationExecution(Timestamped, Base):

@@ -7,7 +7,7 @@ from sqlalchemy import delete, select, text
 
 from app import main
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, Repository, RepositorySnapshot, Service, User
+from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -297,6 +297,75 @@ def test_repository_cross_project_isolation(monkeypatch):
                 if user:
                     db.delete(user)
             for organization_id in organization_ids:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_proposal_approval_requires_review_and_independent_reviewer(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main, "generate_incident_analysis", lambda context: {"summary": "safe change", "root_cause": "bounded pool", "candidate_paths": ["services/checkout/pool.py"], "patch_diff": "diff --git a/services/checkout/pool.py b/services/checkout/pool.py\n--- a/services/checkout/pool.py\n+++ b/services/checkout/pool.py\n@@\n-old\n+new\n", "rationale": "Bound the pool.", "test_strategy": "Run checkout tests.", "rollback_strategy": "Revert the commit.", "risk": "low", "confidence": 0.9})
+    admin_email = f"proposal-admin-{uuid4().hex[:8]}@example.com"
+    reviewer_email = f"proposal-reviewer-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    admin_client = TestClient(main.app)
+    reviewer_client = TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    user_ids = []
+    try:
+        registered = admin_client.post("/api/v1/auth/register", json={"email": admin_email, "password": password, "organization_name": "Proposal Approval Org"})
+        assert registered.status_code == 201
+        admin_headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            admin_user = db.scalar(select(User).where(User.email_normalized == admin_email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == admin_user.id))
+            user_ids.append(admin_user.id)
+        project = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "Approval Project", "organization_id": str(organization_id)})
+        assert project.status_code == 201
+        project_id = project.json()["id"]; project_ids.append(project_id)
+        with SessionLocal() as db:
+            admin_user = db.scalar(select(User).where(User.email_normalized == admin_email))
+            repository = Repository(project_id=project_id, connected_by_user_id=admin_user.id, url="https://github.com/example/approval.git", status="synced", last_commit_sha="approval-commit-001")
+            db.add(repository); db.flush()
+            db.add(RepositorySnapshot(repository_id=repository.id, project_id=project_id, commit_sha="approval-commit-001", status="completed", snapshot_metadata={"files": [{"path": "services/checkout/pool.py"}]}))
+            db.commit()
+        incident = admin_client.post(f"/api/v1/projects/{project_id}/incidents", headers=admin_headers, json={"title": "Approval incident", "fingerprint": f"approval-{uuid4().hex}"})
+        assert incident.status_code == 201
+        run = admin_client.post(f"/api/v1/incidents/{incident.json()['id']}/remediation/analyze", headers=admin_headers)
+        assert run.status_code == 201
+        proposal = admin_client.post(f"/api/v1/analysis-runs/{run.json()['id']}/proposal", headers=admin_headers)
+        assert proposal.status_code == 201
+        proposal_id = proposal.json()["id"]
+        assert admin_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=admin_headers, json={"status": "approved"}).status_code == 403
+        assert admin_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=admin_headers, json={"status": "review"}).status_code == 200
+        with SessionLocal() as db:
+            reviewer = User(email=reviewer_email, email_normalized=reviewer_email, password_hash=main.password_hash.hash(password), is_verified=True)
+            db.add(reviewer); db.flush()
+            db.add(ProjectMember(project_id=project_id, user_id=reviewer.id, role="reviewer"))
+            user_ids.append(reviewer.id)
+            db.commit()
+        login = reviewer_client.post("/api/v1/auth/login", json={"email": reviewer_email, "password": password})
+        assert login.status_code == 200
+        reviewer_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        approved = reviewer_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=reviewer_headers, json={"status": "approved"})
+        assert approved.status_code == 200 and len(approved.json()["approval_digest"]) == 64
+        detail = reviewer_client.get(f"/api/v1/remediation-proposals/{proposal_id}", headers=reviewer_headers)
+        assert detail.status_code == 200 and detail.json()["approved_by_user_id"] == login.json()["user"]["id"]
+    finally:
+        with SessionLocal() as db:
+            for user_id in user_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+            db.execute(delete(Project).where(Project.id.in_(project_ids)))
+            for user_id in user_ids:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            if organization_id:
                 organization = db.get(Organization, organization_id)
                 if organization:
                     db.delete(organization)
