@@ -276,3 +276,65 @@ class RemediationPlan(Timestamped, Base):
     rollback_strategy: Mapped[str] = mapped_column(Text, nullable=False)
     confidence: Mapped[float] = mapped_column(nullable=False)
     evidence_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
+class AnalysisRun(Timestamped, Base):
+    __tablename__ = "analysis_runs"
+    __table_args__ = (Index("ix_analysis_runs_incident_created", "incident_id", "created_at"), Index("ix_analysis_runs_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    repository_snapshot_id: Mapped[UUID | None] = mapped_column(ForeignKey("repository_snapshots.id", ondelete="SET NULL"))
+    requested_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="requested", nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    context_metadata: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RemediationProposal(Timestamped, Base):
+    __tablename__ = "remediation_proposals"
+    __table_args__ = (Index("ix_remediation_proposals_incident_created", "incident_id", "created_at"), Index("ix_remediation_proposals_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    remediation_plan_id: Mapped[UUID | None] = mapped_column(ForeignKey("remediation_plans.id", ondelete="SET NULL"))
+    analysis_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("analysis_runs.id", ondelete="SET NULL"))
+    repository_snapshot_id: Mapped[UUID | None] = mapped_column(ForeignKey("repository_snapshots.id", ondelete="SET NULL"))
+    created_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    base_commit_sha: Mapped[str] = mapped_column(String(80), nullable=False)
+    patch_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    candidate_paths: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    patch_diff: Mapped[str] = mapped_column(Text, nullable=False)
+    rationale: Mapped[str] = mapped_column(Text, nullable=False)
+    test_strategy: Mapped[str] = mapped_column(Text, nullable=False)
+    rollback_strategy: Mapped[str] = mapped_column(Text, nullable=False)
+    risk: Mapped[str] = mapped_column(String(30), default="medium", nullable=False)
+    confidence: Mapped[float] = mapped_column(nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="draft", nullable=False)
+
+
+class RemediationExecution(Timestamped, Base):
+    __tablename__ = "remediation_executions"
+    __table_args__ = (Index("ix_remediation_executions_plan_created", "remediation_plan_id", "created_at"), Index("ix_remediation_executions_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    remediation_plan_id: Mapped[UUID | None] = mapped_column(ForeignKey("remediation_plans.id", ondelete="SET NULL"))
+    proposal_id: Mapped[UUID | None] = mapped_column(ForeignKey("remediation_proposals.id", ondelete="SET NULL"))
+    approved_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    executed_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(30), default="requested", nullable=False)
+    approval_digest: Mapped[str | None] = mapped_column(String(64))
+    command: Mapped[str | None] = mapped_column(String(255))
+    exit_code: Mapped[int | None]
+    stdout: Mapped[str | None] = mapped_column(Text)
+    stderr: Mapped[str | None] = mapped_column(Text)
+    workspace_metadata: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
