@@ -4,6 +4,7 @@ import secrets
 import logging
 import json
 import re
+import os
 import time
 from uuid import uuid4
 import httpx
@@ -210,6 +211,20 @@ def _new_refresh_token(db: Session, user: User, family=None, parent=None, reques
 
 def _api_key_hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+def _resolve_repository_secret(secret_ref: str | None) -> str | None:
+    if not secret_ref:
+        return None
+    if settings.repository_secret_provider == "aws_secrets_manager":
+        try:
+            import boto3
+            value = boto3.client("secretsmanager").get_secret_value(SecretId=secret_ref).get("SecretString")
+            return value
+        except Exception as error:
+            raise HTTPException(status_code=503, detail=f"Repository secret provider unavailable: {type(error).__name__}")
+    if settings.repository_secret_provider == "environment" and secret_ref.startswith("env://"):
+        return os.environ.get(secret_ref.removeprefix("env://"))
+    raise HTTPException(status_code=503, detail="Repository credentials require a configured external secret provider")
 
 def _telemetry_principal(project_id: str, authorization: str | None, x_api_key: str | None, db: Session):
     if x_api_key:
@@ -763,7 +778,7 @@ def request_repository_sync(repository_id: str, user: User = Depends(current_use
     project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER))
     repository.status = "syncing"
     try:
-        indexed = sync_repository(repository.url, repository.default_branch)
+        indexed = sync_repository(repository.url, repository.default_branch, _resolve_repository_secret(repository.credentials_secret_ref))
         snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha=indexed["commit_sha"], status="completed", snapshot_metadata=indexed["metadata"])
         repository.status = "synced"
         repository.last_commit_sha = indexed["commit_sha"]

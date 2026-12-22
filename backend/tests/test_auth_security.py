@@ -133,6 +133,7 @@ def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
 def test_repository_sync_context_and_remediation_plan(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     monkeypatch.setattr(main, "sync_repository", lambda *args, **kwargs: {"commit_sha": "abc123", "metadata": {"files": [{"path": "services/checkout/pool.py", "language": "python"}], "file_count": 1, "excluded_count": 2, "languages": {"python": 1}, "frameworks": ["pyproject.toml"], "services": ["checkout"], "workspace_destroyed": True}})
+    monkeypatch.setattr(main, "_resolve_repository_secret", lambda ref: None)
     email = f"repo-test-{uuid4().hex[:8]}@example.com"
     password = "CorrectHorseBattery12!"
     client = TestClient(main.app)

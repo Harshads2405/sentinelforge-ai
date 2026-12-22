@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -26,8 +25,10 @@ def _validate_url(url: str) -> None:
         raise RepositorySyncError("Only credential-free HTTP(S) repository URLs are allowed")
 
 
-def _run_git(args: list[str], cwd: Path | None = None, timeout: int = 60) -> str:
+def _run_git(args: list[str], cwd: Path | None = None, timeout: int = 60, token: str | None = None) -> str:
     env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"}
+    if token:
+        env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader", "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {token}"})
     result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
     if result.returncode:
         raise RepositorySyncError(result.stderr[-1000:] or "git command failed")
@@ -43,12 +44,12 @@ def _language(path: Path) -> str | None:
     return {".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript", ".go": "go", ".rs": "rust", ".java": "java", ".cs": "csharp"}.get(path.suffix.lower())
 
 
-def sync_repository(url: str, branch: str = "main") -> dict:
+def sync_repository(url: str, branch: str = "main", token: str | None = None) -> dict:
     _validate_url(url)
     with tempfile.TemporaryDirectory(prefix="sentinelforge-index-") as workspace:
         root = Path(workspace) / "repo"
-        _run_git(["clone", "--depth", "1", "--single-branch", "--branch", branch, url, str(root)], timeout=120)
-        commit_sha = _run_git(["rev-parse", "HEAD"], cwd=root)
+        _run_git(["clone", "--depth", "1", "--single-branch", "--branch", branch, url, str(root)], timeout=120, token=token)
+        commit_sha = _run_git(["rev-parse", "HEAD"], cwd=root, token=token)
         files: list[dict] = []
         languages: dict[str, int] = {}
         frameworks: set[str] = set()
