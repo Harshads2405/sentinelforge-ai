@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ from sqlalchemy import delete, select, text
 
 from app import main
 from app import execution_service
+from app import repository_indexer
 from app.db import SessionLocal
 from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
@@ -50,6 +52,20 @@ def test_validation_execution_rejects_non_allowlisted_profile():
     with pytest.raises(execution_service.ValidationExecutionError):
         execution_service.run_validation("https://github.com/example/repository.git", "main", "commit", "diff", "arbitrary_shell", 30)
     assert set(execution_service.allowed_test_profiles()) == {"node_test", "python_compile", "python_pytest"}
+
+
+def test_git_runner_preserves_runtime_environment(monkeypatch):
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured.update(kwargs["env"])
+        return repository_indexer.subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(repository_indexer.subprocess, "run", fake_run)
+    assert repository_indexer._run_git(["version"]) == "ok"
+    assert captured["PATH"] == os.environ.get("PATH", "")
+    assert captured["GIT_TERMINAL_PROMPT"] == "0"
+    assert captured["GIT_CONFIG_NOSYSTEM"] == "1"
 
 
 def test_validation_execution_timeout_redacts_output(monkeypatch):
