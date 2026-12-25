@@ -21,6 +21,13 @@ class Settings(BaseSettings):
     require_email_verification: bool = False
     email_verification_minutes: int = 60
     password_reset_minutes: int = 30
+    oidc_enabled: bool = False
+    oidc_issuer_url: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: str | None = None
+    oidc_redirect_uri: str | None = None
+    oidc_scopes: str = "openid email profile"
+    oidc_auto_provision: bool = False
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
@@ -34,6 +41,8 @@ class Settings(BaseSettings):
         if self.app_env.strip().lower() == "production":
             if not self.jwt_secret or len(self.jwt_secret) < 32:
                 raise ValueError("JWT_SECRET must be set to at least 32 characters in production")
+            if self.oidc_enabled and (not self.oidc_issuer_url or not self.oidc_client_id or not self.oidc_client_secret or not self.oidc_redirect_uri):
+                raise ValueError("OIDC production configuration requires issuer, client ID, client secret, and redirect URI")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

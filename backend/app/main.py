@@ -9,7 +9,7 @@ import re
 import os
 import struct
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 import httpx
 import jwt
@@ -17,6 +17,7 @@ import redis
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 from sqlalchemy import func, or_, select
@@ -24,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, ExternalIdentity, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .recovery_service import build_replay_snapshot, verify_validation_execution
@@ -344,6 +345,38 @@ def _user_from_mfa_challenge(db: Session, raw_token: str) -> User:
     except (jwt.InvalidTokenError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
 
+def _oidc_discovery() -> dict:
+    if not settings.oidc_enabled or not settings.oidc_issuer_url or not settings.oidc_client_id:
+        raise HTTPException(status_code=404, detail="OIDC is not configured")
+    try:
+        response = httpx.get(f"{settings.oidc_issuer_url.rstrip('/')}/.well-known/openid-configuration", timeout=10)
+        response.raise_for_status()
+        document = response.json()
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(status_code=503, detail=f"OIDC provider unavailable: {type(error).__name__}")
+    required = ("authorization_endpoint", "token_endpoint", "jwks_uri")
+    if any(not document.get(key) for key in required):
+        raise HTTPException(status_code=503, detail="OIDC discovery document is incomplete")
+    return document
+
+def _oidc_claims(discovery: dict, id_token: str) -> dict:
+    try:
+        header = jwt.get_unverified_header(id_token)
+        algorithm = header.get("alg")
+        if algorithm not in {"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}:
+            raise ValueError("unsupported OIDC signing algorithm")
+        signing_key = jwt.PyJWKClient(discovery["jwks_uri"], cache_jwk_set=True, lifespan=300).get_signing_key_from_jwt(id_token).key
+        return jwt.decode(id_token, signing_key, algorithms=[algorithm], audience=settings.oidc_client_id, issuer=settings.oidc_issuer_url)
+    except (jwt.InvalidTokenError, KeyError, ValueError, httpx.HTTPError) as error:
+        raise HTTPException(status_code=401, detail=f"Invalid OIDC identity token: {type(error).__name__}")
+
+def _oidc_email(claims: dict) -> str:
+    email = claims.get("email")
+    verified = claims.get("email_verified") is True or str(claims.get("email_verified", "")).lower() == "true"
+    if not isinstance(email, str) or not email.strip() or not verified:
+        raise HTTPException(status_code=403, detail="OIDC provider did not return a verified email")
+    return email.strip().lower()
+
 def _mfa_factor_valid(user: User, code: str | None, recovery_code: str | None) -> bool:
     secret = _decrypt_mfa_secret(user)
     if code and secret and _verify_totp(secret, code):
@@ -627,6 +660,78 @@ def disable_mfa(payload: MfaCodeRequest, request: Request, response: Response, u
     db.commit()
     response.delete_cookie("sentinelforge_refresh")
     return {"status": "disabled", "sessions_revoked": True}
+
+@app.get("/api/v1/auth/oidc/{provider}/authorize", tags=["auth"])
+def oidc_authorize(provider: str, request: Request, db: Session = Depends(get_db)) -> RedirectResponse:
+    if provider != "oidc":
+        raise HTTPException(status_code=404, detail="OIDC provider not found")
+    discovery = _oidc_discovery()
+    state = secrets.token_urlsafe(32)
+    nonce = secrets.token_urlsafe(32)
+    redirect_uri = settings.oidc_redirect_uri or str(request.url_for("oidc_callback", provider=provider))
+    db.add(OidcLoginState(provider=provider, state_hash=hashlib.sha256(state.encode()).hexdigest(), nonce_hash=hashlib.sha256(nonce.encode()).hexdigest(), redirect_uri=redirect_uri, expires_at=datetime.now(timezone.utc) + timedelta(minutes=10), requested_ip=request.client.host if request.client else None, user_agent=request.headers.get("user-agent")))
+    db.commit()
+    params = {"client_id": settings.oidc_client_id, "response_type": "code", "redirect_uri": redirect_uri, "scope": settings.oidc_scopes, "state": state, "nonce": nonce}
+    return RedirectResponse(f"{discovery['authorization_endpoint']}?{urlencode(params)}", status_code=307)
+
+@app.get("/api/v1/auth/oidc/{provider}/callback", tags=["auth"])
+def oidc_callback(provider: str, request: Request, response: Response, code: str | None = Query(default=None), state: str | None = Query(default=None), error: str | None = Query(default=None), db: Session = Depends(get_db)) -> dict:
+    if provider != "oidc" or not state:
+        raise HTTPException(status_code=400, detail="Invalid OIDC callback")
+    state_record = db.scalar(select(OidcLoginState).where(OidcLoginState.provider == provider, OidcLoginState.state_hash == hashlib.sha256(state.encode()).hexdigest()).with_for_update())
+    now = datetime.now(timezone.utc)
+    if not state_record or state_record.consumed_at is not None or state_record.expires_at <= now:
+        raise HTTPException(status_code=400, detail="Invalid or expired OIDC state")
+    state_record.consumed_at = now
+    db.commit()
+    if error or not code:
+        raise HTTPException(status_code=401, detail="OIDC authorization was not completed")
+    discovery = _oidc_discovery()
+    try:
+        token_response = httpx.post(discovery["token_endpoint"], data={"grant_type": "authorization_code", "code": code, "redirect_uri": state_record.redirect_uri, "client_id": settings.oidc_client_id, "client_secret": settings.oidc_client_secret}, timeout=10)
+        token_response.raise_for_status()
+        token_document = token_response.json()
+        id_token = token_document.get("id_token")
+        if not isinstance(id_token, str):
+            raise ValueError("missing id_token")
+        claims = _oidc_claims(discovery, id_token)
+        if not hmac.compare_digest(hashlib.sha256(str(claims.get("nonce", "")).encode()).hexdigest(), state_record.nonce_hash):
+            raise ValueError("OIDC nonce mismatch")
+        email = _oidc_email(claims)
+        subject = claims.get("sub")
+        if not isinstance(subject, str) or not subject:
+            raise ValueError("missing OIDC subject")
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, ValueError, KeyError) as error:
+        raise HTTPException(status_code=401, detail=f"OIDC authentication failed: {type(error).__name__}")
+
+    identity = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == provider, ExternalIdentity.subject == subject))
+    user = db.get(User, identity.user_id) if identity else db.scalar(select(User).where(User.email_normalized == email))
+    if user and not user.is_active:
+        _audit(db, user.id, _organization_id(db, user.id), "auth.oidc.login.inactive", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=401, detail="User is inactive")
+    if not identity and user and not user.is_verified:
+        _audit(db, user.id, _organization_id(db, user.id), "auth.oidc.login.unverified", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=403, detail="Existing account must be verified before OIDC linking")
+    if not user:
+        if not settings.oidc_auto_provision:
+            raise HTTPException(status_code=403, detail="OIDC account is not provisioned")
+        organization = Organization(name=f"{email} Organization", slug=f"sso-{secrets.token_hex(8)}")
+        user = User(email=email, email_normalized=email, password_hash=password_hash.hash(secrets.token_urlsafe(48)), is_verified=True)
+        db.add_all([organization, user])
+        db.flush()
+        db.add(OrganizationMember(organization_id=organization.id, user_id=user.id, role=Role.ADMIN))
+        _audit(db, user.id, organization.id, "auth.oidc.provisioned", "success", request.headers.get("x-request-id"), details={"provider": provider})
+    elif not identity:
+        user.is_verified = True
+    if not identity:
+        db.add(ExternalIdentity(user_id=user.id, provider=provider, subject=subject, email_at_link=email, last_login_at=now))
+    else:
+        identity.last_login_at = now
+    return _finish_login(user, request, response, db, audit_action="auth.oidc.login.success")
 
 @app.post("/api/v1/auth/refresh", tags=["auth"])
 def refresh_access_token(request: Request, response: Response, refresh: str | None = Cookie(default=None, alias="sentinelforge_refresh"), db: Session = Depends(get_db)) -> dict:

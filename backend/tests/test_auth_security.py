@@ -1,5 +1,6 @@
 import os
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import pytest
@@ -10,7 +11,7 @@ from app import main
 from app import execution_service
 from app import repository_indexer
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
+from app.models import ApiKey, AuditEvent, ExternalIdentity, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -846,6 +847,77 @@ def test_day7_mfa_totp_recovery_codes_and_disable(monkeypatch):
         with SessionLocal() as db:
             actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.actor_user_id == user_id)).all())
             assert {"auth.mfa.enabled", "auth.login.mfa_required", "auth.mfa.failure", "auth.mfa.disabled"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_day7_oidc_authorization_code_linking_and_state_replay(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.settings, "oidc_enabled", True)
+    monkeypatch.setattr(main.settings, "oidc_issuer_url", "https://issuer.example.com")
+    monkeypatch.setattr(main.settings, "oidc_client_id", "sentinelforge-client")
+    monkeypatch.setattr(main.settings, "oidc_client_secret", "oidc-client-secret")
+    monkeypatch.setattr(main.settings, "oidc_auto_provision", True)
+    monkeypatch.setattr(main.settings, "oidc_redirect_uri", None)
+    monkeypatch.setattr(main, "_oidc_discovery", lambda: {"authorization_endpoint": "https://issuer.example.com/authorize", "token_endpoint": "https://issuer.example.com/token", "jwks_uri": "https://issuer.example.com/jwks"})
+    monkeypatch.setattr(main, "_oidc_claims", lambda discovery, id_token: {"sub": "oidc-subject-001", "nonce": "nonce-value", "email": "oidc-user@example.com", "email_verified": True})
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"id_token": "opaque-test-id-token", "access_token": "provider-access-token"}
+
+    monkeypatch.setattr(main.httpx, "post", lambda *args, **kwargs: FakeResponse())
+    oidc_values = iter(["state-value", "nonce-value"])
+    original_token_urlsafe = main.secrets.token_urlsafe
+    def deterministic_token_urlsafe(length):
+        if length == 32:
+            try:
+                return next(oidc_values)
+            except StopIteration:
+                pass
+        return original_token_urlsafe(length)
+    monkeypatch.setattr(main.secrets, "token_urlsafe", deterministic_token_urlsafe)
+    client = TestClient(main.app)
+    user_id = None
+    organization_id = None
+    try:
+        authorize = client.get("/api/v1/auth/oidc/oidc/authorize", follow_redirects=False)
+        assert authorize.status_code == 307
+        location = urlparse(authorize.headers["location"])
+        assert location.netloc == "issuer.example.com"
+        params = parse_qs(location.query)
+        assert params["client_id"] == ["sentinelforge-client"]
+        callback = client.get("/api/v1/auth/oidc/oidc/callback", params={"code": "authorization-code", "state": params["state"][0]})
+        assert callback.status_code == 200
+        assert callback.json()["user"]["email"] == "oidc-user@example.com"
+        assert callback.json()["access_token"]
+        assert client.cookies.get("sentinelforge_refresh")
+        replay = client.get("/api/v1/auth/oidc/oidc/callback", params={"code": "authorization-code", "state": params["state"][0]})
+        assert replay.status_code == 400
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == "oidc-user@example.com"))
+            user_id = user.id
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+            identity = db.scalar(select(ExternalIdentity).where(ExternalIdentity.provider == "oidc", ExternalIdentity.subject == "oidc-subject-001"))
+            assert identity and identity.user_id == user.id
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.actor_user_id == user.id)).all())
+            assert {"auth.oidc.provisioned", "auth.oidc.login.success"}.issubset(actions)
     finally:
         with SessionLocal() as db:
             if user_id:
