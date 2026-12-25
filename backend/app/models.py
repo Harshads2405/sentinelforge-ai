@@ -341,3 +341,68 @@ class RemediationExecution(Timestamped, Base):
     workspace_metadata: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RecoveryRun(Timestamped, Base):
+    __tablename__ = "recovery_runs"
+    __table_args__ = (UniqueConstraint("project_id", "incident_id", "idempotency_key", name="uq_recovery_run_idempotency"), Index("ix_recovery_runs_incident_created", "incident_id", "created_at"), Index("ix_recovery_runs_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    proposal_id: Mapped[UUID | None] = mapped_column(ForeignKey("remediation_proposals.id", ondelete="SET NULL"))
+    execution_id: Mapped[UUID | None] = mapped_column(ForeignKey("remediation_executions.id", ondelete="SET NULL"))
+    requested_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="requested", nullable=False)
+    verification_spec: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RecoveryCheck(Timestamped, Base):
+    __tablename__ = "recovery_checks"
+    __table_args__ = (UniqueConstraint("recovery_run_id", "name", name="uq_recovery_check_name"), Index("ix_recovery_checks_run_created", "recovery_run_id", "created_at"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    recovery_run_id: Mapped[UUID] = mapped_column(ForeignKey("recovery_runs.id", ondelete="CASCADE"), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    check_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    expected: Mapped[dict | None] = mapped_column(JSON)
+    observed: Mapped[dict | None] = mapped_column(JSON)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    duration_ms: Mapped[int | None]
+
+
+class ReplayRun(Timestamped, Base):
+    __tablename__ = "replay_runs"
+    __table_args__ = (UniqueConstraint("project_id", "incident_id", "idempotency_key", name="uq_replay_run_idempotency"), Index("ix_replay_runs_incident_created", "incident_id", "created_at"), Index("ix_replay_runs_project_status", "project_id", "status"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    requested_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="requested", nullable=False)
+    read_only: Mapped[bool] = mapped_column(default=True, nullable=False)
+    source_snapshot: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class EvaluationResult(Timestamped, Base):
+    __tablename__ = "evaluation_results"
+    __table_args__ = (UniqueConstraint("recovery_run_id", name="uq_evaluation_recovery_run"), Index("ix_evaluation_results_incident_created", "incident_id", "created_at"))
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    incident_id: Mapped[UUID] = mapped_column(ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False)
+    recovery_run_id: Mapped[UUID] = mapped_column(ForeignKey("recovery_runs.id", ondelete="CASCADE"), nullable=False)
+    replay_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("replay_runs.id", ondelete="SET NULL"))
+    evaluated_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    scores: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
