@@ -19,9 +19,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AnalysisRun, ApiKey, AuditEvent, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
+from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
 
 try:
@@ -179,6 +180,13 @@ class RemediationStatusChange(BaseModel):
 class ValidationExecutionRequest(BaseModel):
     test_profile: str = Field(default="python_compile", max_length=40)
     timeout_seconds: int = Field(default=300, ge=5, le=600)
+
+class RecoveryVerificationRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=120)
+    execution_id: str
+
+class ReplayRequest(BaseModel):
+    idempotency_key: str = Field(min_length=8, max_length=120)
 
 class AnalysisRunResponse(BaseModel):
     id: str
@@ -1063,6 +1071,66 @@ def get_remediation_execution(execution_id: str, user: User = Depends(current_us
         raise HTTPException(status_code=404, detail="Remediation execution not found")
     _project_access(db, user, str(execution.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     return {"id": str(execution.id), "proposal_id": str(execution.proposal_id) if execution.proposal_id else None, "status": execution.status, "command": execution.command, "exit_code": execution.exit_code, "stdout": execution.stdout, "stderr": execution.stderr, "workspace_metadata": execution.workspace_metadata, "started_at": execution.started_at, "completed_at": execution.completed_at}
+
+@app.post("/api/v1/incidents/{incident_id}/recovery/verify", status_code=201, tags=["recovery"])
+def verify_incident_recovery(incident_id: str, payload: RecoveryVerificationRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
+    existing = db.scalar(select(RecoveryRun).where(RecoveryRun.project_id == project.id, RecoveryRun.incident_id == incident.id, RecoveryRun.idempotency_key == payload.idempotency_key))
+    if existing:
+        checks = db.scalars(select(RecoveryCheck).where(RecoveryCheck.recovery_run_id == existing.id).order_by(RecoveryCheck.created_at.asc())).all()
+        return {"id": str(existing.id), "incident_id": str(incident.id), "status": existing.status, "idempotent_replay": True, "result": existing.result, "checks": [{"name": check.name, "status": check.status, "observed": check.observed, "error": check.error_message} for check in checks]}
+    execution = db.get(RemediationExecution, payload.execution_id)
+    if not execution or execution.project_id != project.id or execution.incident_id != incident.id:
+        raise HTTPException(status_code=404, detail="Validation execution not found for this incident")
+    run = RecoveryRun(project_id=project.id, incident_id=incident.id, proposal_id=None, execution_id=execution.id, requested_by_user_id=user.id, idempotency_key=payload.idempotency_key, status="running", verification_spec={"checks": ["validation_passed"]}, started_at=datetime.now(timezone.utc))
+    db.add(run); db.flush()
+    check_status, details, error_message = verify_validation_execution(execution)
+    db.add(RecoveryCheck(recovery_run_id=run.id, project_id=project.id, name="validation_passed", check_type="remediation_execution", status=check_status, expected=details["expected"], observed=details["observed"], error_message=error_message, duration_ms=0))
+    run.status = "passed" if check_status == "passed" else "failed"
+    run.result = {"checks_passed": check_status == "passed", "ready_for_resolution": check_status == "passed", "execution_id": str(execution.id)}
+    run.completed_at = datetime.now(timezone.utc)
+    _audit(db, user.id, project.organization_id, "incident.recovery.verification_completed", "success" if run.status == "passed" else "failure", request_id=request.headers.get("x-request-id"), details={"recovery_run_id": str(run.id), "execution_id": str(execution.id), "status": run.status}, project_id=project.id, target_type="recovery_run", target_id=str(run.id))
+    db.commit()
+    return {"id": str(run.id), "incident_id": str(incident.id), "status": run.status, "result": run.result, "checks": [{"name": "validation_passed", "status": check_status, "observed": details["observed"], "error": error_message}]}
+
+@app.get("/api/v1/incidents/{incident_id}/recovery-runs", tags=["recovery"])
+def list_recovery_runs(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, _, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    runs = db.scalars(select(RecoveryRun).where(RecoveryRun.incident_id == incident.id).order_by(RecoveryRun.created_at.desc())).all()
+    return {"recovery_runs": [{"id": str(run.id), "status": run.status, "result": run.result, "created_at": run.created_at, "completed_at": run.completed_at} for run in runs]}
+
+@app.get("/api/v1/recovery-runs/{recovery_run_id}", tags=["recovery"])
+def get_recovery_run(recovery_run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    run = db.get(RecoveryRun, recovery_run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Recovery run not found")
+    _project_access(db, user, str(run.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    checks = db.scalars(select(RecoveryCheck).where(RecoveryCheck.recovery_run_id == run.id).order_by(RecoveryCheck.created_at.asc())).all()
+    return {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status, "result": run.result, "error": run.error_message, "checks": [{"id": str(check.id), "name": check.name, "check_type": check.check_type, "status": check.status, "expected": check.expected, "observed": check.observed, "error": check.error_message} for check in checks], "started_at": run.started_at, "completed_at": run.completed_at}
+
+@app.post("/api/v1/incidents/{incident_id}/replay", status_code=201, tags=["recovery"])
+def replay_incident(incident_id: str, payload: ReplayRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    existing = db.scalar(select(ReplayRun).where(ReplayRun.project_id == project.id, ReplayRun.incident_id == incident.id, ReplayRun.idempotency_key == payload.idempotency_key))
+    if existing:
+        return {"id": str(existing.id), "incident_id": str(incident.id), "status": existing.status, "read_only": existing.read_only, "result": existing.result, "idempotent_replay": True}
+    snapshot = build_replay_snapshot(db, incident)
+    replay = ReplayRun(project_id=project.id, incident_id=incident.id, requested_by_user_id=user.id, idempotency_key=payload.idempotency_key, status="running", read_only=True, source_snapshot=snapshot, started_at=datetime.now(timezone.utc))
+    db.add(replay); db.flush()
+    replay.status = "passed"
+    replay.result = {"read_only": True, "stages": ["incident", "evidence", "timeline", "analysis", "proposal", "execution", "recovery"], "counts": {key: len(value) for key, value in snapshot.items() if isinstance(value, list)}}
+    replay.completed_at = datetime.now(timezone.utc)
+    _audit(db, user.id, project.organization_id, "incident.replay.completed", "success", request_id=request.headers.get("x-request-id"), details={"replay_run_id": str(replay.id), "read_only": True}, project_id=project.id, target_type="replay_run", target_id=str(replay.id))
+    db.commit()
+    return {"id": str(replay.id), "incident_id": str(incident.id), "status": replay.status, "read_only": replay.read_only, "result": replay.result}
+
+@app.get("/api/v1/replay-runs/{replay_run_id}", tags=["recovery"])
+def get_replay_run(replay_run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    replay = db.get(ReplayRun, replay_run_id)
+    if not replay:
+        raise HTTPException(status_code=404, detail="Replay run not found")
+    _project_access(db, user, str(replay.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    return {"id": str(replay.id), "incident_id": str(replay.incident_id), "status": replay.status, "read_only": replay.read_only, "source_snapshot": replay.source_snapshot, "result": replay.result, "started_at": replay.started_at, "completed_at": replay.completed_at}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:

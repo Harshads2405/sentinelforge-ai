@@ -10,7 +10,7 @@ from app import main
 from app import execution_service
 from app import repository_indexer
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, RemediationProposal, Repository, RepositorySnapshot, Service, User
+from app.models import ApiKey, AuditEvent, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -429,6 +429,122 @@ def test_proposal_approval_requires_review_and_independent_reviewer(monkeypatch)
                 organization = db.get(Organization, organization_id)
                 if organization:
                     db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+def test_recovery_verification_and_read_only_replay(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    email = f"recovery-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    project_id = None
+    incident_id = None
+    user_id = None
+    try:
+        registered = client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": password, "organization_name": "Recovery Org"},
+        )
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            user_id = user.id
+            organization_id = db.scalar(
+                select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id)
+            )
+        created_project = client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"name": "Recovery Project", "organization_id": str(organization_id)},
+        )
+        assert created_project.status_code == 201
+        project_id = created_project.json()["id"]
+        created_incident = client.post(
+            f"/api/v1/projects/{project_id}/incidents",
+            headers=headers,
+            json={"title": "Recovery validation incident", "fingerprint": f"recovery-{uuid4().hex}"},
+        )
+        assert created_incident.status_code == 201
+        incident_id = created_incident.json()["id"]
+        with SessionLocal() as db:
+            execution = RemediationExecution(
+                project_id=project_id,
+                incident_id=incident_id,
+                status="passed",
+                command="python_compile",
+                exit_code=0,
+                stdout="PASS",
+                stderr="",
+                workspace_metadata={"workspace_destroyed": True},
+                executed_by_user_id=user_id,
+            )
+            db.add(execution)
+            db.commit()
+            execution_id = str(execution.id)
+
+        recovery_payload = {"idempotency_key": f"recovery-{uuid4().hex}", "execution_id": execution_id}
+        verified = client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/verify",
+            headers=headers,
+            json=recovery_payload,
+        )
+        assert verified.status_code == 201
+        assert verified.json()["status"] == "passed"
+        assert verified.json()["result"]["ready_for_resolution"] is True
+        repeated_verification = client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/verify",
+            headers=headers,
+            json=recovery_payload,
+        )
+        assert repeated_verification.status_code == 201
+        assert repeated_verification.json()["idempotent_replay"] is True
+
+        replay_payload = {"idempotency_key": f"replay-{uuid4().hex}"}
+        replayed = client.post(
+            f"/api/v1/incidents/{incident_id}/replay",
+            headers=headers,
+            json=replay_payload,
+        )
+        assert replayed.status_code == 201
+        assert replayed.json()["status"] == "passed"
+        assert replayed.json()["read_only"] is True
+        repeated_replay = client.post(
+            f"/api/v1/incidents/{incident_id}/replay",
+            headers=headers,
+            json=replay_payload,
+        )
+        assert repeated_replay.status_code == 201
+        assert repeated_replay.json()["idempotent_replay"] is True
+        recovery_detail = client.get(
+            f"/api/v1/recovery-runs/{verified.json()['id']}", headers=headers
+        )
+        assert recovery_detail.status_code == 200
+        replay_detail = client.get(
+            f"/api/v1/replay-runs/{replayed.json()['id']}", headers=headers
+        )
+        assert replay_detail.status_code == 200
+        assert replay_detail.json()["source_snapshot"]["incident"]["id"] == incident_id
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert "incident.recovery.verification_completed" in actions
+            assert "incident.replay.completed" in actions
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
             db.commit()
 
 
