@@ -45,6 +45,10 @@ class User(Timestamped, Base):
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     token_version: Mapped[int] = mapped_column(default=0, nullable=False)
+    mfa_enabled: Mapped[bool] = mapped_column(default=False, nullable=False)
+    mfa_secret_encrypted: Mapped[str | None] = mapped_column(String(512))
+    mfa_recovery_codes: Mapped[list | None] = mapped_column(JSON)
+    mfa_enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     memberships: Mapped[list["OrganizationMember"]] = relationship(back_populates="user", cascade="all, delete-orphan")
 
 

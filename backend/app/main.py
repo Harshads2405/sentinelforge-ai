@@ -1,15 +1,20 @@
 from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
+import hmac
 import secrets
 import logging
 import json
 import re
 import os
+import struct
 import time
+from urllib.parse import quote
 from uuid import uuid4
 import httpx
 import jwt
 import redis
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -114,6 +119,15 @@ class AccountTokenConfirm(BaseModel):
 
 class PasswordResetConfirm(AccountTokenConfirm):
     new_password: str = Field(min_length=12, max_length=256)
+
+class MfaChallengeVerify(BaseModel):
+    mfa_token: str = Field(min_length=20, max_length=1000)
+    code: str | None = Field(default=None, min_length=6, max_length=6)
+    recovery_code: str | None = Field(default=None, min_length=10, max_length=64)
+
+class MfaCodeRequest(BaseModel):
+    code: str | None = Field(default=None, min_length=6, max_length=6)
+    recovery_code: str | None = Field(default=None, min_length=10, max_length=64)
 
 class Registration(Credentials):
     organization_name: str = Field(min_length=2, max_length=120)
@@ -266,6 +280,75 @@ def _account_token_for_use(db: Session, raw_token: str, purpose: str) -> Account
 
 def _development_token(raw_token: str) -> str | None:
     return raw_token if settings.app_env.strip().lower() in {"development", "test"} else None
+
+def _mfa_cipher() -> Fernet:
+    key = base64.urlsafe_b64encode(hashlib.sha256(settings.jwt_secret.encode()).digest())
+    return Fernet(key)
+
+def _encrypt_mfa_secret(secret: str) -> str:
+    return _mfa_cipher().encrypt(secret.encode()).decode()
+
+def _decrypt_mfa_secret(user: User) -> str | None:
+    if not user.mfa_secret_encrypted:
+        return None
+    try:
+        return _mfa_cipher().decrypt(user.mfa_secret_encrypted.encode()).decode()
+    except (InvalidToken, ValueError):
+        return None
+
+def _totp_code(secret: str, timestamp: float | None = None) -> str:
+    timestamp = time.time() if timestamp is None else timestamp
+    counter = int(timestamp // 30)
+    padded = secret + "=" * ((8 - len(secret) % 8) % 8)
+    key = base64.b32decode(padded, casefold=True)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
+    return f"{value:06d}"
+
+def _verify_totp(secret: str, code: str | None) -> bool:
+    if not code or not code.isdigit() or len(code) != 6:
+        return False
+    now = time.time()
+    return any(hmac.compare_digest(_totp_code(secret, now + offset * 30), code) for offset in (-1, 0, 1))
+
+def _new_mfa_recovery_codes() -> tuple[list[str], list[str]]:
+    raw_codes = [secrets.token_hex(10) for _ in range(10)]
+    return raw_codes, [hashlib.sha256(code.encode()).hexdigest() for code in raw_codes]
+
+def _consume_recovery_code(user: User, recovery_code: str | None) -> bool:
+    if not recovery_code or not user.mfa_recovery_codes:
+        return False
+    digest = hashlib.sha256(recovery_code.strip().lower().encode()).hexdigest()
+    remaining = list(user.mfa_recovery_codes)
+    for index, stored in enumerate(remaining):
+        if hmac.compare_digest(stored, digest):
+            remaining.pop(index)
+            user.mfa_recovery_codes = remaining
+            return True
+    return False
+
+def _mfa_challenge(user: User) -> str:
+    now = datetime.now(timezone.utc)
+    return jwt.encode({"sub": str(user.id), "typ": "mfa_challenge", "ver": user.token_version, "iat": now, "exp": now + timedelta(minutes=5), "jti": secrets.token_hex(16)}, settings.jwt_secret, algorithm="HS256")
+
+def _user_from_mfa_challenge(db: Session, raw_token: str) -> User:
+    try:
+        payload = jwt.decode(raw_token, settings.jwt_secret, algorithms=["HS256"])
+        if payload.get("typ") != "mfa_challenge" or not payload.get("sub"):
+            raise ValueError("wrong token type")
+        user = db.get(User, payload["sub"])
+        if not user or not user.is_active or not user.mfa_enabled or payload.get("ver") != user.token_version:
+            raise ValueError("invalid challenge")
+        return user
+    except (jwt.InvalidTokenError, KeyError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
+
+def _mfa_factor_valid(user: User, code: str | None, recovery_code: str | None) -> bool:
+    secret = _decrypt_mfa_secret(user)
+    if code and secret and _verify_totp(secret, code):
+        return True
+    return _consume_recovery_code(user, recovery_code)
 
 def _api_key_hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
@@ -427,6 +510,16 @@ def register(payload: Registration, request: Request, response: Response, db: Se
     response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
     return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
 
+def _finish_login(user: User, request: Request, response: Response, db: Session, audit_action: str = "auth.login.success") -> dict:
+    refresh, refresh_record = _new_refresh_token(db, user, request=request)
+    user.last_login_at = datetime.now(timezone.utc)
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    _audit(db, user.id, _organization_id(db, user.id), audit_action, "success", request.headers.get("x-request-id"))
+    db.commit()
+    response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
+    return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
+
 @app.post("/api/v1/auth/login", tags=["auth"])
 def login(credentials: Credentials, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
     normalized = credentials.email.strip().lower()
@@ -463,14 +556,77 @@ def login(credentials: Credentials, request: Request, response: Response, db: Se
                 _audit(db, user.id, org_id, action, "failure", request.headers.get("x-request-id"))
                 db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    refresh, refresh_record = _new_refresh_token(db, user, request=request)
-    user.last_login_at = datetime.now(timezone.utc)
-    user.failed_login_attempts = 0
-    user.locked_until = None
-    _audit(db, user.id, _organization_id(db, user.id), "auth.login.success", "success", request.headers.get("x-request-id"))
+    if user.mfa_enabled:
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        _audit(db, user.id, _organization_id(db, user.id), "auth.login.mfa_required", "success", request.headers.get("x-request-id"))
+        db.commit()
+        return {"mfa_required": True, "mfa_token": _mfa_challenge(user), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
+    return _finish_login(user, request, response, db)
+
+@app.post("/api/v1/auth/mfa/verify", tags=["auth"])
+def verify_mfa_challenge(payload: MfaChallengeVerify, request: Request, response: Response, db: Session = Depends(get_db)) -> dict:
+    user = _user_from_mfa_challenge(db, payload.mfa_token)
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limit(f"mfa:{client_ip}:{user.id}", 10, 300):
+        _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.rate_limited", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=429, detail="Too many MFA attempts; try again later")
+    if not _mfa_factor_valid(user, payload.code, payload.recovery_code):
+        _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.failure", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=401, detail="Invalid MFA code")
+    result = _finish_login(user, request, response, db)
+    result["mfa_verified"] = True
+    return result
+
+@app.post("/api/v1/auth/mfa/setup", tags=["auth"])
+def setup_mfa(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    if user.mfa_enabled:
+        raise HTTPException(status_code=409, detail="MFA is already enabled")
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    user.mfa_secret_encrypted = _encrypt_mfa_secret(secret)
     db.commit()
-    response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
-    return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
+    issuer = quote("SentinelForge AI", safe="")
+    account = quote(user.email, safe="")
+    return {"secret": secret, "otpauth_uri": f"otpauth://totp/{issuer}:{account}?secret={secret}&issuer={issuer}&algorithm=SHA1&digits=6&period=30"}
+
+@app.post("/api/v1/auth/mfa/enable", tags=["auth"])
+def enable_mfa(payload: MfaCodeRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    secret = _decrypt_mfa_secret(user)
+    if user.mfa_enabled or not secret:
+        raise HTTPException(status_code=400, detail="MFA setup is not pending")
+    if not _verify_totp(secret, payload.code):
+        _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.enable_failed", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=400, detail="Invalid MFA code")
+    recovery_codes, recovery_hashes = _new_mfa_recovery_codes()
+    user.mfa_enabled = True
+    user.mfa_recovery_codes = recovery_hashes
+    user.mfa_enabled_at = datetime.now(timezone.utc)
+    _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.enabled", "success", request.headers.get("x-request-id"))
+    db.commit()
+    return {"status": "enabled", "recovery_codes": recovery_codes}
+
+@app.post("/api/v1/auth/mfa/disable", tags=["auth"])
+def disable_mfa(payload: MfaCodeRequest, request: Request, response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    if not user.mfa_enabled or not _mfa_factor_valid(user, payload.code, payload.recovery_code):
+        _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.disable_failed", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=401, detail="Valid MFA code required")
+    now = datetime.now(timezone.utc)
+    user.mfa_enabled = False
+    user.mfa_secret_encrypted = None
+    user.mfa_recovery_codes = None
+    user.mfa_enabled_at = None
+    user.token_version += 1
+    for session in db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))):
+        session.revoked_at = now
+        session.revocation_reason = "mfa-disabled"
+    _audit(db, user.id, _organization_id(db, user.id), "auth.mfa.disabled", "success", request.headers.get("x-request-id"))
+    db.commit()
+    response.delete_cookie("sentinelforge_refresh")
+    return {"status": "disabled", "sessions_revoked": True}
 
 @app.post("/api/v1/auth/refresh", tags=["auth"])
 def refresh_access_token(request: Request, response: Response, refresh: str | None = Cookie(default=None, alias="sentinelforge_refresh"), db: Session = Depends(get_db)) -> dict:

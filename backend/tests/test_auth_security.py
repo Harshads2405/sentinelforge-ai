@@ -795,6 +795,75 @@ def test_day7_email_verification_password_reset_and_session_management(monkeypat
 
 
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_day7_mfa_totp_recovery_codes_and_disable(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    email = f"day7-mfa-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    login_client = TestClient(main.app)
+    organization_id = None
+    user_id = None
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Day 7 MFA Org"})
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        setup = client.post("/api/v1/auth/mfa/setup", headers=headers)
+        assert setup.status_code == 200
+        secret = setup.json()["secret"]
+        assert setup.json()["otpauth_uri"].startswith("otpauth://totp/")
+        enabled = client.post("/api/v1/auth/mfa/enable", headers=headers, json={"code": main._totp_code(secret)})
+        assert enabled.status_code == 200
+        recovery_codes = enabled.json()["recovery_codes"]
+        assert len(recovery_codes) == 10
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            user_id = user.id
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+            assert user.mfa_enabled is True
+            assert user.mfa_secret_encrypted != secret
+            assert recovery_codes[0] not in user.mfa_recovery_codes
+
+        mfa_login = login_client.post("/api/v1/auth/login", json={"email": email, "password": password})
+        assert mfa_login.status_code == 200 and mfa_login.json()["mfa_required"] is True
+        assert "access_token" not in mfa_login.json()
+        challenge = mfa_login.json()["mfa_token"]
+        assert login_client.post("/api/v1/auth/mfa/verify", json={"mfa_token": challenge, "code": "000000"}).status_code == 401
+        verified = login_client.post("/api/v1/auth/mfa/verify", json={"mfa_token": challenge, "code": main._totp_code(secret)})
+        assert verified.status_code == 200 and verified.json()["mfa_verified"] is True
+        authenticated_headers = {"Authorization": f"Bearer {verified.json()['access_token']}"}
+        assert login_client.get("/api/v1/auth/me", headers=authenticated_headers).status_code == 200
+
+        recovery_client = TestClient(main.app)
+        recovery_login = recovery_client.post("/api/v1/auth/login", json={"email": email, "password": password})
+        recovery_verified = recovery_client.post("/api/v1/auth/mfa/verify", json={"mfa_token": recovery_login.json()["mfa_token"], "recovery_code": recovery_codes[0]})
+        assert recovery_verified.status_code == 200 and recovery_verified.json()["mfa_verified"] is True
+        assert recovery_client.post("/api/v1/auth/mfa/verify", json={"mfa_token": recovery_login.json()["mfa_token"], "recovery_code": recovery_codes[0]}).status_code == 401
+
+        disabled = recovery_client.post("/api/v1/auth/mfa/disable", headers={"Authorization": f"Bearer {recovery_verified.json()['access_token']}"}, json={"code": main._totp_code(secret)})
+        assert disabled.status_code == 200 and disabled.json()["sessions_revoked"] is True
+        plain_login = TestClient(main.app).post("/api/v1/auth/login", json={"email": email, "password": password})
+        assert plain_login.status_code == 200 and "mfa_required" not in plain_login.json()
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.actor_user_id == user_id)).all())
+            assert {"auth.mfa.enabled", "auth.login.mfa_required", "auth.mfa.failure", "auth.mfa.disabled"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"
