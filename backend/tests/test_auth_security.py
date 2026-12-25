@@ -772,9 +772,11 @@ def test_day7_email_verification_password_reset_and_session_management(monkeypat
         active_session = next(item for item in sessions.json()["sessions"] if item["active"])
         revoked = client.delete(f"/api/v1/auth/sessions/{active_session['id']}", headers=current_headers)
         assert revoked.status_code == 200 and revoked.json()["status"] == "session_revoked"
+        # Revoking the session bound to the access token must invalidate that
+        # token immediately; a session-management endpoint must not leave a
+        # revoked session usable until the JWT expires.
         listed = client.get("/api/v1/auth/sessions", headers=current_headers)
-        assert listed.status_code == 200
-        assert any(item["id"] == active_session["id"] and not item["active"] for item in listed.json()["sessions"])
+        assert listed.status_code == 401
     finally:
         with SessionLocal() as db:
             if user_id:
