@@ -13,6 +13,9 @@ type RemediationPlan = { id: string; title: string; summary: string; status: str
 type AnalysisRun = { id: string; incident_id: string; status: string; provider: string; model: string; result?: Record<string, unknown>; error?: string };
 type RemediationProposal = { id: string; incident_id: string; status: string; base_commit_sha: string; patch_digest: string; candidate_paths: string[]; patch_diff: string; rationale: string; test_strategy: string; rollback_strategy: string; risk: string; confidence: number; approval_digest?: string | null };
 type RemediationExecution = { id: string; proposal_id: string; status: string; command: string; exit_code?: number | null; stdout: string; stderr: string; workspace_metadata: Record<string, unknown> };
+type RecoveryRun = { id: string; status: string; result?: Record<string, unknown>; idempotent_replay?: boolean };
+type ReplayRun = { id: string; status: string; read_only: boolean; result?: Record<string, unknown>; idempotent_replay?: boolean };
+type EvaluationResult = { id: string; status: string; summary: string; scores: Record<string, number> };
 
 async function request(path: string, options: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
@@ -47,6 +50,9 @@ export default function Home() {
   const [analysisRun, setAnalysisRun] = useState<AnalysisRun | null>(null);
   const [proposal, setProposal] = useState<RemediationProposal | null>(null);
   const [execution, setExecution] = useState<RemediationExecution | null>(null);
+  const [recoveryRun, setRecoveryRun] = useState<RecoveryRun | null>(null);
+  const [replayRun, setReplayRun] = useState<ReplayRun | null>(null);
+  const [evaluation, setEvaluation] = useState<EvaluationResult | null>(null);
   const [executionProfile, setExecutionProfile] = useState("python_compile");
   const [busy, setBusy] = useState(false);
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
@@ -68,7 +74,7 @@ export default function Home() {
   }
   async function loadInvestigation(incidentId: string) {
     setInvestigatedIncidentId(incidentId);
-    setAnalysisRun(null); setProposal(null); setExecution(null);
+    setAnalysisRun(null); setProposal(null); setExecution(null); setRecoveryRun(null); setReplayRun(null); setEvaluation(null);
     const [evidenceResult, timelineResult, notesResult] = await Promise.all([
       request(`/incidents/${incidentId}/evidence`, { headers: authHeaders }),
       request(`/incidents/${incidentId}/timeline`, { headers: authHeaders }),
@@ -164,6 +170,34 @@ export default function Home() {
     catch (error) { setMessage(error instanceof Error ? error.message : "Validation execution failed"); }
     finally { setBusy(false); }
   }
+  async function verifyRecovery() {
+    if (!investigatedIncidentId || !execution || execution.status !== "passed") return;
+    setBusy(true);
+    try { const result = await request(`/incidents/${investigatedIncidentId}/recovery/verify`, { method: "POST", headers: authHeaders, body: JSON.stringify({ execution_id: execution.id, idempotency_key: `ui-recovery-${execution.id}` }) }); setRecoveryRun(result); setMessage(`Recovery verification ${result.status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Recovery verification failed"); }
+    finally { setBusy(false); }
+  }
+  async function runReplay() {
+    if (!investigatedIncidentId) return;
+    setBusy(true);
+    try { const result = await request(`/incidents/${investigatedIncidentId}/replay`, { method: "POST", headers: authHeaders, body: JSON.stringify({ idempotency_key: `ui-replay-${investigatedIncidentId}` }) }); setReplayRun(result); setMessage(`Read-only replay ${result.status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Replay failed"); }
+    finally { setBusy(false); }
+  }
+  async function evaluateRecovery() {
+    if (!recoveryRun || !replayRun) return;
+    setBusy(true);
+    try { const result = await request(`/recovery-runs/${recoveryRun.id}/evaluate`, { method: "POST", headers: authHeaders, body: JSON.stringify({ replay_run_id: replayRun.id, status: "accepted", summary: "Validation and read-only replay passed in the control plane.", scores: { recovery: 1, replay: 1 } }) }); setEvaluation(result); setMessage(`Recovery evaluation ${result.status}.`); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Recovery evaluation failed"); }
+    finally { setBusy(false); }
+  }
+  async function finalizeRecovery() {
+    if (!investigatedIncidentId || !recoveryRun || evaluation?.status !== "accepted") return;
+    setBusy(true);
+    try { await request(`/incidents/${investigatedIncidentId}/recovery/finalize`, { method: "POST", headers: authHeaders, body: JSON.stringify({ recovery_run_id: recoveryRun.id }) }); await loadIncidents(); await loadInvestigation(investigatedIncidentId); setMessage("Recovery finalized and incident resolved."); }
+    catch (error) { setMessage(error instanceof Error ? error.message : "Recovery finalization failed"); }
+    finally { setBusy(false); }
+  }
 
   return <main className="shell">
     <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 3 INVESTIGATIONS</span></header>
@@ -177,6 +211,7 @@ export default function Home() {
       <section id="investigation" className="grid"><article className="card"><p className="eyebrow">TIMELINE</p>{timeline.length === 0 ? <p className="muted">Select Investigate on an incident.</p> : timeline.map((entry) => <div className="investigation-row" key={`${entry.source}-${entry.id}`}><strong>{entry.event_type}</strong><span className="muted">{new Date(entry.occurred_at).toLocaleString()}</span></div>)}</article><article className="card"><p className="eyebrow">EVIDENCE</p>{evidence.length === 0 ? <p className="muted">No evidence selected.</p> : evidence.map((item) => <div className="investigation-row" key={item.id}><strong>{item.source_reference}</strong><span className="muted">{item.content_hash.slice(0, 12)}…</span></div>)}<input aria-label="Evidence source" value={evidenceSource} onChange={(e) => setEvidenceSource(e.target.value)} placeholder="Source type" /><input aria-label="Evidence reference" value={evidenceReference} onChange={(e) => setEvidenceReference(e.target.value)} placeholder="Source reference" /><textarea aria-label="Evidence content" value={evidenceContent} onChange={(e) => setEvidenceContent(e.target.value)} placeholder="Evidence summary" /><button disabled={!investigatedIncidentId || !evidenceReference.trim() || !evidenceContent.trim()} onClick={addEvidence}>Add evidence</button></article><article className="card"><p className="eyebrow">NOTES & ASSIGNMENT</p>{notes.map((note) => <div className="investigation-row" key={note.id}><span>{note.body}</span></div>)}<textarea aria-label="Investigation note" value={noteBody} onChange={(e) => setNoteBody(e.target.value)} placeholder="Add an investigation note" /><button disabled={!noteBody.trim() || !investigatedIncidentId} onClick={() => addNote(investigatedIncidentId)}>Add note</button><input aria-label="Assignee user ID" value={assigneeId} onChange={(e) => setAssigneeId(e.target.value)} placeholder="Assignee user UUID (admin)" /><button disabled={!assigneeId.trim() || !investigatedIncidentId} onClick={assignIncident}>Assign incident</button></article></section>
       <section className="card"><div className="section-head"><div><p className="eyebrow">REMEDIATION PLANS</p><h3>Evidence-backed change proposals</h3></div><span className="badge">APPROVAL REQUIRED</span></div>{plans.length === 0 ? <p className="muted">Select Investigate to load plans for an incident.</p> : plans.map((plan) => <div className="investigation-row" key={plan.id}><span><strong>{plan.title}</strong><small>{plan.status} · {plan.risk} risk · {Math.round(plan.confidence * 100)}% confidence</small></span><select aria-label={`Plan status for ${plan.title}`} value={plan.status} onChange={(e) => updatePlanStatus(plan.id, e.target.value)}><option>draft</option><option>review</option><option>approved</option><option>rejected</option><option>superseded</option></select></div>)}<div className="plan-form"><input aria-label="Remediation plan title" value={planTitle} onChange={(e) => setPlanTitle(e.target.value)} placeholder="Plan title" /><textarea aria-label="Remediation plan summary" value={planSummary} onChange={(e) => setPlanSummary(e.target.value)} placeholder="Proposed change summary" /><button disabled={!investigatedIncidentId || !planTitle.trim() || !planSummary.trim()} onClick={createPlan}>Create plan for review</button></div></section>
       <section className="card remediation-intelligence"><div className="section-head"><div><p className="eyebrow">AI REMEDIATION</p><h3>Analyze, review, validate</h3></div><span className="badge">APPROVAL-BOUND</span></div><div className="actions"><button disabled={!investigatedIncidentId || busy} onClick={analyzeIncident}>Analyze selected incident</button>{analysisRun && analysisRun.status === "completed" && <button disabled={busy || Boolean(proposal)} onClick={generateProposal}>Generate commit-bound proposal</button>}</div>{analysisRun && <div className="analysis-summary"><small>{analysisRun.status} · {analysisRun.provider} · {analysisRun.model}</small><strong>{String(analysisRun.result?.summary ?? "Analysis completed")}</strong><p className="muted">{String(analysisRun.result?.root_cause ?? "Review the generated result below.")}</p></div>}{proposal && <div className="proposal-review"><div className="investigation-row"><span><strong>Proposal {proposal.status}</strong><small>Base commit {proposal.base_commit_sha.slice(0, 12)} · {Math.round(proposal.confidence * 100)}% confidence · {proposal.risk} risk</small></span><div className="actions">{proposal.status === "draft" && <button onClick={() => updateProposalStatus("review")}>Submit for review</button>}{proposal.status === "review" && <><button onClick={() => updateProposalStatus("approved")}>Approve</button><button onClick={() => updateProposalStatus("rejected")}>Reject</button></>}{proposal.status === "approved" && <><select aria-label="Validation profile" value={executionProfile} onChange={(e) => setExecutionProfile(e.target.value)}><option value="python_compile">Python compile</option><option value="python_pytest">Python tests</option><option value="node_test">Node tests</option></select><button disabled={busy} onClick={executeProposal}>Run validation</button></>}</div></div><p><strong>Candidate files:</strong> {proposal.candidate_paths.join(", ")}</p><p className="muted">{proposal.rationale}</p><pre className="diff-view">{proposal.patch_diff}</pre><div className="strategy-grid"><div><small>TEST STRATEGY</small><p>{proposal.test_strategy}</p></div><div><small>ROLLBACK STRATEGY</small><p>{proposal.rollback_strategy}</p></div></div></div>}{execution && <div className={`execution-result ${execution.status}`}><strong>Validation {execution.status}</strong><small>{execution.command} · exit code {execution.exit_code ?? "timeout"}</small><pre>{execution.stdout || execution.stderr || "No output"}</pre></div>}</section>
+      <section className="card recovery-panel"><div className="section-head"><div><p className="eyebrow">RECOVERY CONTROL</p><h3>Verify, replay, and finalize</h3></div><span className="badge">READ-ONLY REPLAY</span></div><p className="muted">Recovery requires a passed isolated validation, then a read-only replay and reviewer evaluation before resolution.</p><div className="actions"><button disabled={!execution || execution.status !== "passed" || busy} onClick={verifyRecovery}>Verify recovery</button><button disabled={!investigatedIncidentId || busy} onClick={runReplay}>Run read-only replay</button><button disabled={!recoveryRun || !replayRun || busy} onClick={evaluateRecovery}>Accept evaluation</button><button disabled={evaluation?.status !== "accepted" || busy} onClick={finalizeRecovery}>Finalize and resolve</button></div><div className="recovery-states"><span>Validation: <strong>{execution?.status ?? "pending"}</strong></span><span>Recovery: <strong>{recoveryRun?.status ?? "pending"}</strong></span><span>Replay: <strong>{replayRun?.status ?? "pending"}</strong></span><span>Evaluation: <strong>{evaluation?.status ?? "pending"}</strong></span></div>{evaluation && <p className="notice">{evaluation.summary}</p>}</section>
     </>}
     {message && <p className="notice">{message}</p>}<footer>SentinelForge AI <span>•</span> Local development mode</footer>
   </main>;
