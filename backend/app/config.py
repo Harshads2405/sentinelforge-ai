@@ -28,6 +28,17 @@ class Settings(BaseSettings):
     oidc_redirect_uri: str | None = None
     oidc_scopes: str = "openid email profile"
     oidc_auto_provision: bool = False
+    email_provider: str = "disabled"
+    email_from: str | None = None
+    email_reply_to: str | None = None
+    email_action_base_url: str | None = None
+    email_timeout_seconds: int = 10
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_use_tls: bool = True
+    ses_region: str | None = None
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
@@ -43,6 +54,12 @@ class Settings(BaseSettings):
                 raise ValueError("JWT_SECRET must be set to at least 32 characters in production")
             if self.oidc_enabled and (not self.oidc_issuer_url or not self.oidc_client_id or not self.oidc_client_secret or not self.oidc_redirect_uri):
                 raise ValueError("OIDC production configuration requires issuer, client ID, client secret, and redirect URI")
+            if self.email_provider not in {"smtp", "ses"} or not self.email_from or not self.email_action_base_url:
+                raise ValueError("Production email requires EMAIL_PROVIDER=smtp|ses, EMAIL_FROM, and EMAIL_ACTION_BASE_URL")
+            if self.email_provider == "smtp" and not self.smtp_host:
+                raise ValueError("SMTP production email requires SMTP_HOST")
+            if self.email_provider == "ses" and not self.ses_region:
+                raise ValueError("SES production email requires SES_REGION")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

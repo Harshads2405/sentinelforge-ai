@@ -30,6 +30,7 @@ from .analysis_service import build_incident_context, generate_incident_analysis
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
+from .email_service import EmailDeliveryError, send_password_reset_email, send_verification_email
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -803,6 +804,11 @@ def request_email_verification(payload: AccountEmailRequest, request: Request, d
         raw, _ = _new_account_token(db, user, "email_verification", settings.email_verification_minutes, request)
         _audit(db, user.id, _organization_id(db, user.id), "auth.email_verification.requested", "success", request.headers.get("x-request-id"))
         db.commit()
+        try:
+            send_verification_email(user.email, raw, settings)
+        except EmailDeliveryError:
+            _audit(db, user.id, _organization_id(db, user.id), "auth.email_verification.delivery_failed", "failure", request.headers.get("x-request-id"))
+            db.commit()
         response["verification_token"] = _development_token(raw)
     return response
 
@@ -830,6 +836,11 @@ def request_password_reset(payload: AccountEmailRequest, request: Request, db: S
         raw, _ = _new_account_token(db, user, "password_reset", settings.password_reset_minutes, request)
         _audit(db, user.id, _organization_id(db, user.id), "auth.password_reset.requested", "success", request.headers.get("x-request-id"))
         db.commit()
+        try:
+            send_password_reset_email(user.email, raw, settings)
+        except EmailDeliveryError:
+            _audit(db, user.id, _organization_id(db, user.id), "auth.password_reset.delivery_failed", "failure", request.headers.get("x-request-id"))
+            db.commit()
         response["reset_token"] = _development_token(raw)
     return response
 

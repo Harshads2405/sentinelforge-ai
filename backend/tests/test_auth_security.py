@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select, text
 
 from app import main
+from app import email_service
 from app import execution_service
 from app import repository_indexer
 from app.db import SessionLocal
@@ -39,6 +40,52 @@ def test_rate_limit_uses_local_fallback(monkeypatch):
     assert main._rate_limit("fallback-test", 2, 60) is True
     assert main._rate_limit("fallback-test", 2, 60) is True
     assert main._rate_limit("fallback-test", 2, 60) is False
+
+
+def test_production_email_delivery_uses_smtp_and_action_link(monkeypatch):
+    sent = []
+    class FakeSmtp:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("smtp.example.com", 587, 10)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            return None
+
+        def starttls(self, context):
+            assert context is not None
+
+        def login(self, username, password):
+            assert (username, password) == ("smtp-user", "smtp-password")
+
+        def send_message(self, message):
+            sent.append(message)
+
+    monkeypatch.setattr(email_service.smtplib, "SMTP", FakeSmtp)
+    monkeypatch.setattr(main.settings, "app_env", "production")
+    monkeypatch.setattr(main.settings, "email_provider", "smtp")
+    monkeypatch.setattr(main.settings, "email_from", "security@sentinelforge.example")
+    monkeypatch.setattr(main.settings, "email_action_base_url", "https://app.example.com")
+    monkeypatch.setattr(main.settings, "smtp_host", "smtp.example.com")
+    monkeypatch.setattr(main.settings, "smtp_port", 587)
+    monkeypatch.setattr(main.settings, "smtp_username", "smtp-user")
+    monkeypatch.setattr(main.settings, "smtp_password", "smtp-password")
+    email_service.send_verification_email("person@example.com", "opaque-token", main.settings)
+    assert len(sent) == 1
+    assert sent[0]["To"] == "person@example.com"
+    assert "https://app.example.com/verify-email?token=opaque-token" in sent[0].get_body(preferencelist=("plain",)).get_content()
+
+
+def test_production_email_fails_closed_without_provider(monkeypatch):
+    monkeypatch.setattr(main.settings, "app_env", "production")
+    monkeypatch.setattr(main.settings, "email_provider", "disabled")
+    with pytest.raises(email_service.EmailDeliveryError):
+        email_service.send_email("person@example.com", "Subject", "body", "<p>body</p>", main.settings)
 
 
 def test_repository_secret_provider_returns_only_configured_token(monkeypatch):
