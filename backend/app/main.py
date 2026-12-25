@@ -36,10 +36,18 @@ try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
     REQUEST_COUNT = Counter("sentinelforge_http_requests_total", "HTTP requests", ["method", "path", "status"])
     REQUEST_LATENCY = Histogram("sentinelforge_http_request_duration_seconds", "HTTP request latency", ["method", "path"])
+    AUTH_EVENTS = Counter("sentinelforge_auth_events_total", "Authentication events", ["action", "outcome"])
+    TELEMETRY_EVENTS = Counter("sentinelforge_telemetry_events_total", "Telemetry ingestion events", ["event_type", "outcome"])
+    INCIDENT_EVENTS = Counter("sentinelforge_incident_events_total", "Incident lifecycle events", ["action", "outcome"])
+    DEPENDENCY_ERRORS = Counter("sentinelforge_dependency_errors_total", "External dependency failures", ["dependency", "operation"])
 except ImportError:  # Dependency is installed in production from requirements.txt.
     CONTENT_TYPE_LATEST = "text/plain; version=0.0.4"
     REQUEST_COUNT = None
     REQUEST_LATENCY = None
+    AUTH_EVENTS = None
+    TELEMETRY_EVENTS = None
+    INCIDENT_EVENTS = None
+    DEPENDENCY_ERRORS = None
     def generate_latest():
         return b"# prometheus_client is not installed\n"
 
@@ -68,6 +76,16 @@ logger = logging.getLogger("sentinelforge.api")
 app = FastAPI(title="SentinelForge AI API", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_origin], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
+def _metric(counter, *labels) -> None:
+    if counter:
+        counter.labels(*labels).inc()
+
+def _current_trace_id() -> str | None:
+    if not trace:
+        return None
+    span_context = trace.get_current_span().get_span_context()
+    return format(span_context.trace_id, "032x") if span_context.is_valid else None
+
 @app.middleware("http")
 async def request_id_middleware(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or str(uuid4())
@@ -92,7 +110,7 @@ async def request_id_middleware(request: Request, call_next):
             REQUEST_LATENCY.labels(request.method, path).observe(elapsed)
         if 'response' in locals() and REQUEST_COUNT:
             REQUEST_COUNT.labels(request.method, path, str(response.status_code)).inc()
-        logger.info(json.dumps({"event": "http_request", "request_id": request_id, "method": request.method, "path": path, "status": response.status_code if 'response' in locals() else 500, "duration_ms": round(elapsed * 1000, 2)}))
+        logger.info(json.dumps({"event": "http_request", "request_id": request_id, "trace_id": _current_trace_id(), "method": request.method, "path": path, "status": response.status_code if 'response' in locals() else 500, "duration_ms": round(elapsed * 1000, 2)}))
     response.headers["x-request-id"] = request_id
     if settings.security_headers_enabled:
         response.headers["x-content-type-options"] = "nosniff"
@@ -566,6 +584,7 @@ def _finish_login(user: User, request: Request, response: Response, db: Session,
     user.failed_login_attempts = 0
     user.locked_until = None
     _audit(db, user.id, _organization_id(db, user.id), audit_action, "success", request.headers.get("x-request-id"))
+    _metric(AUTH_EVENTS, audit_action, "success")
     db.commit()
     response.set_cookie("sentinelforge_refresh", refresh, httponly=True, secure=_secure_cookies(), samesite="lax", max_age=settings.refresh_token_days * 86400)
     return {"access_token": _access_token(user, refresh_record.id), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
@@ -579,25 +598,29 @@ def login(credentials: Credentials, request: Request, response: Response, db: Se
         if user:
             _audit(db, user.id, _organization_id(db, user.id), "auth.login.rate_limited", "rejected", request.headers.get("x-request-id"))
             db.commit()
+        _metric(AUTH_EVENTS, "auth.login.rate_limited", "rejected")
         raise HTTPException(status_code=429, detail="Too many login attempts; try again later")
     user = db.scalar(select(User).where(User.email_normalized == normalized).with_for_update())
     now = datetime.now(timezone.utc)
     if user and user.locked_until and user.locked_until > now:
         _audit(db, user.id, _organization_id(db, user.id), "auth.login.locked", "rejected", request.headers.get("x-request-id"))
         db.commit()
+        _metric(AUTH_EVENTS, "auth.login.locked", "rejected")
         raise HTTPException(status_code=429, detail="Account temporarily locked; try again later")
     if user and not user.is_active:
         _audit(db, user.id, _organization_id(db, user.id), "auth.login.inactive", "rejected", request.headers.get("x-request-id"))
         db.commit()
+        _metric(AUTH_EVENTS, "auth.login.inactive", "rejected")
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if user and settings.require_email_verification and not user.is_verified:
         _audit(db, user.id, _organization_id(db, user.id), "auth.login.unverified", "rejected", request.headers.get("x-request-id"))
         db.commit()
+        _metric(AUTH_EVENTS, "auth.login.unverified", "rejected")
         raise HTTPException(status_code=403, detail="Email verification required")
+    action = "auth.login.failure"
     if not user or not password_hash.verify(credentials.password, user.password_hash):
         if user:
             user.failed_login_attempts += 1
-            action = "auth.login.failure"
             if user.failed_login_attempts >= settings.failed_password_threshold:
                 user.locked_until = now + timedelta(minutes=settings.login_lockout_minutes)
                 action = "auth.login.locked"
@@ -605,11 +628,13 @@ def login(credentials: Credentials, request: Request, response: Response, db: Se
             if org_id:
                 _audit(db, user.id, org_id, action, "failure", request.headers.get("x-request-id"))
                 db.commit()
+        _metric(AUTH_EVENTS, action, "rejected")
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if user.mfa_enabled:
         user.failed_login_attempts = 0
         user.locked_until = None
         _audit(db, user.id, _organization_id(db, user.id), "auth.login.mfa_required", "success", request.headers.get("x-request-id"))
+        _metric(AUTH_EVENTS, "auth.login.mfa_required", "success")
         db.commit()
         return {"mfa_required": True, "mfa_token": _mfa_challenge(user), "token_type": "bearer", "user": {"id": str(user.id), "email": user.email}}
     return _finish_login(user, request, response, db)
@@ -1057,6 +1082,9 @@ def ingest_telemetry(project_id: str, event_type: str, payload: TelemetryIngest,
     if api_key:
         api_key.last_used_at = datetime.now(timezone.utc)
     db.commit()
+    _metric(TELEMETRY_EVENTS, event_type, "accepted")
+    if incident_id:
+        _metric(INCIDENT_EVENTS, "created_from_telemetry", "success")
     return {"event_id": str(event.id), "project_id": str(project.id), "source_service": payload.service_id, "event_type": event_type, "occurred_at": event.occurred_at, "severity": event.severity, "payload": event.payload, "correlation_id": event.correlation_id, "deduplication_key": event.deduplication_key, "incident_id": incident_id}
 
 @app.post("/api/v1/projects/{project_id}/events/logs", status_code=201, tags=["telemetry"])
@@ -1091,6 +1119,7 @@ def create_incident(project_id: str, payload: IncidentCreate, user: User = Depen
         action = "incident.created"
     _audit(db, user.id, project.organization_id, action, "success", details={"incident_id": str(incident.id), "deduplicated": deduplicated}, project_id=project.id, target_type="incident", target_id=str(incident.id))
     db.commit()
+    _metric(INCIDENT_EVENTS, "deduplicated" if deduplicated else "created", "success")
     return {"id": str(incident.id), "project_id": str(project.id), "status": incident.status, "severity": incident.severity, "title": incident.title, "deduplicated": deduplicated}
 
 @app.get("/api/v1/projects/{project_id}/incidents", tags=["incidents"])
