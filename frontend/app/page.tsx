@@ -16,11 +16,15 @@ type RemediationExecution = { id: string; proposal_id: string; status: string; c
 type RecoveryRun = { id: string; status: string; result?: Record<string, unknown>; idempotent_replay?: boolean };
 type ReplayRun = { id: string; status: string; read_only: boolean; result?: Record<string, unknown>; idempotent_replay?: boolean };
 type EvaluationResult = { id: string; status: string; summary: string; scores: Record<string, number> };
+type AuthUser = { id: string; email: string; is_active?: boolean };
 
 async function request(path: string, options: RequestInit = {}) {
   const response = await fetch(`${API}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...(options.headers ?? {}) } });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.detail ?? `Request failed (${response.status})`);
+  if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined") window.dispatchEvent(new Event("sentinelforge:session-expired"));
+    throw new Error(body.detail ?? `Request failed (${response.status})`);
+  }
   return body;
 }
 
@@ -29,6 +33,8 @@ export default function Home() {
   const [password, setPassword] = useState("CorrectHorseBattery12!");
   const [organization, setOrganization] = useState("SentinelForge Team");
   const [token, setToken] = useState("");
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authMode, setAuthMode] = useState<"login" | "register">("login");
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<Project | null>(null);
   const [incidents, setIncidents] = useState<Incident[]>([]);
@@ -56,6 +62,12 @@ export default function Home() {
   const [executionProfile, setExecutionProfile] = useState("python_compile");
   const [busy, setBusy] = useState(false);
   const authHeaders: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+
+  async function hydrateSession(accessToken: string) {
+    const profile = await request("/auth/me", { headers: { Authorization: `Bearer ${accessToken}` } });
+    setCurrentUser(profile);
+    await loadProjects(accessToken);
+  }
 
   async function loadProjects(accessToken = token) {
     const result = await request("/projects", { headers: { Authorization: `Bearer ${accessToken}` } });
@@ -85,15 +97,26 @@ export default function Home() {
     setPlans(plansResult.plans);
   }
   useEffect(() => { if (project && token) { loadIncidents(project).catch((error) => setMessage(error.message)); loadRepositories(project).catch((error) => setMessage(error.message)); } }, [project, token]);
-  useEffect(() => { request("/auth/refresh", { method: "POST" }).then((result) => { setToken(result.access_token); return loadProjects(result.access_token); }).catch(() => undefined); }, []);
+  useEffect(() => {
+    const expireSession = () => { setToken(""); setCurrentUser(null); setProjects([]); setProject(null); setMessage("Your session expired. Sign in again to continue."); };
+    window.addEventListener("sentinelforge:session-expired", expireSession);
+    request("/auth/refresh", { method: "POST" }).then(async (result) => { setToken(result.access_token); await hydrateSession(result.access_token); }).catch(() => undefined);
+    return () => window.removeEventListener("sentinelforge:session-expired", expireSession);
+  }, []);
 
   async function authenticate(path: string, event: FormEvent) {
     event.preventDefault(); setBusy(true); setMessage("");
     try {
       const result = await request(path, { method: "POST", body: JSON.stringify(path.endsWith("register") ? { email, password, organization_name: organization } : { email, password }) });
-      setToken(result.access_token); await loadProjects(result.access_token); setMessage("Authenticated successfully.");
+      setToken(result.access_token); await hydrateSession(result.access_token); setMessage(authMode === "register" ? "Workspace created successfully." : "Signed in successfully.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "Authentication failed"); }
     finally { setBusy(false); }
+  }
+  async function logout() {
+    setBusy(true);
+    try { await request("/auth/logout", { method: "POST" }); }
+    catch { /* The local session is cleared even if the cookie is already expired. */ }
+    finally { setToken(""); setCurrentUser(null); setProjects([]); setProject(null); setIncidents([]); setInvestigatedIncidentId(""); setBusy(false); setMessage("You have been signed out."); }
   }
   async function createProject(event: FormEvent) {
     event.preventDefault(); setBusy(true);
@@ -200,10 +223,10 @@ export default function Home() {
   }
 
   return <main className="shell">
-    <header className="topbar"><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1></div><span className="badge">DAY 3 INVESTIGATIONS</span></header>
+    <header className="topbar"><div className="brand-lockup"><div className="brand-mark">SF</div><div><span className="eyebrow">SENTINELFORGE AI</span><h1>Engineering reliability, with evidence.</h1><p className="topbar-subtitle">Operational control plane for engineering teams</p></div></div><div className="session-bar">{token && currentUser ? <div className="session-identity"><span className="session-status" /> <span>{currentUser.email}</span></div> : <span className="badge">SECURE ACCESS</span>}{token ? <button className="button-quiet" onClick={logout} disabled={busy}>Sign out</button> : <a className="button-quiet" href="#auth">Sign in</a>}</div></header>
     <nav className="main-nav" aria-label="Primary navigation"><a className="active" href="#overview">Overview</a><a href="#projects">Projects</a><a href="#incidents">Incidents</a><a href="#investigation">Investigation</a><a href="http://localhost:8000/docs" target="_blank" rel="noreferrer">API Docs ↗</a></nav>
     <section id="overview" className="hero"><div><p className="eyebrow">INDUSTRY-TRACK CONTROL PLANE</p><h2>Detect, investigate, and recover with evidence.</h2><p className="muted light">A connected workspace for telemetry, incidents, evidence, approvals, and audit history.</p><div className="hero-actions"><a className="hero-link" href="#incidents">Open incident queue <span>↓</span></a><a className="hero-link subtle" href="#investigation">Test investigation flow <span>→</span></a></div></div><div className="hero-mark"><span>SF</span></div></section>
-    {!token ? <section className="card auth-card"><p className="eyebrow">SECURE ACCESS</p><h3>Start a workspace session</h3><form onSubmit={(event) => authenticate("/auth/login", event)}><input aria-label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" type="email" required /><input aria-label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" required /><input aria-label="Organization" value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="Organization (registration only)" /><div className="actions"><button disabled={busy}>Log in</button><button type="button" disabled={busy} onClick={(event) => authenticate("/auth/register", event as unknown as FormEvent)}>Register</button></div></form></section> : <>
+    {!token ? <section id="auth" className="card auth-card"><div className="auth-copy"><p className="eyebrow">SECURE ACCESS</p><h3>{authMode === "login" ? "Sign in to your workspace" : "Create your workspace"}</h3><p className="muted">Access incidents, evidence, approvals, and recovery controls from one audited workspace.</p></div><div className="auth-tabs"><button className={authMode === "login" ? "selected" : ""} type="button" onClick={() => setAuthMode("login")}>Sign in</button><button className={authMode === "register" ? "selected" : ""} type="button" onClick={() => setAuthMode("register")}>Create account</button></div><form onSubmit={(event) => authenticate(authMode === "register" ? "/auth/register" : "/auth/login", event)}><label>Email<input aria-label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" type="email" required /></label><label>Password<input aria-label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="12+ characters" type="password" required /></label>{authMode === "register" && <label>Organization<input aria-label="Organization" value={organization} onChange={(e) => setOrganization(e.target.value)} placeholder="Your engineering organization" required /></label>}<button className="primary-action" disabled={busy}>{busy ? "Working…" : authMode === "login" ? "Sign in to SentinelForge" : "Create secure workspace"}</button></form><p className="auth-footnote">Protected by expiring access tokens, refresh rotation, and audited access.</p></section> : <>
       <section className="grid"><article className="card"><p className="label">Projects</p><strong>{projects.length}</strong><p className="muted">PostgreSQL-backed workspaces</p></article><article className="card"><p className="label">Incidents</p><strong>{incidents.length}</strong><p className="muted">Current project incidents</p></article><article className="card"><p className="label">Security</p><strong>RBAC</strong><p className="muted">Audited project access</p></article></section>
       <section id="projects" className="card workspace"><div><p className="eyebrow">PROJECT WORKSPACE</p><h3>{project?.name ?? "No project selected"}</h3><select aria-label="Project" value={project?.id ?? ""} onChange={(e) => setProject(projects.find((item) => item.id === e.target.value) ?? null)}><option value="">Select project</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div><div className="actions"><button onClick={createProject} disabled={busy}>Create project</button><button onClick={triggerIncident} disabled={busy || !project}>Trigger demo incident</button></div></section>
       <section className="card repository-panel"><div className="section-head"><div><p className="eyebrow">REPOSITORIES</p><h3>Repository intelligence</h3></div><span className="badge">READ-ONLY SYNC</span></div><div className="actions"><input aria-label="Repository URL" value={repositoryUrl} onChange={(e) => setRepositoryUrl(e.target.value)} placeholder="https://github.com/org/repository.git" /><button disabled={!repositoryUrl.trim() || !project} onClick={connectRepository}>Connect repository</button></div>{repositories.map((repository) => <div className="investigation-row" key={repository.id}><span><strong>{repository.url}</strong><small>{repository.status} {repository.last_commit_sha ? `· ${repository.last_commit_sha.slice(0, 8)}` : ""}</small></span><button onClick={() => syncRepository(repository.id)}>Sync</button></div>)}</section>
