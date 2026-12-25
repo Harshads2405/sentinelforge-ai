@@ -527,10 +527,46 @@ def test_recovery_verification_and_read_only_replay(monkeypatch):
         )
         assert replay_detail.status_code == 200
         assert replay_detail.json()["source_snapshot"]["incident"]["id"] == incident_id
+        evaluation_payload = {
+            "replay_run_id": replayed.json()["id"],
+            "status": "accepted",
+            "summary": "Validation and read-only replay passed.",
+            "scores": {"recovery": 1.0, "replay": 1.0},
+        }
+        evaluation = client.post(
+            f"/api/v1/recovery-runs/{verified.json()['id']}/evaluate",
+            headers=headers,
+            json=evaluation_payload,
+        )
+        assert evaluation.status_code == 200
+        assert evaluation.json()["status"] == "accepted"
+        repeated_evaluation = client.post(
+            f"/api/v1/recovery-runs/{verified.json()['id']}/evaluate",
+            headers=headers,
+            json=evaluation_payload,
+        )
+        assert repeated_evaluation.status_code == 200
+        assert repeated_evaluation.json()["idempotent_replay"] is True
+        evaluation_detail = client.get(
+            f"/api/v1/recovery-runs/{verified.json()['id']}/evaluation", headers=headers
+        )
+        assert evaluation_detail.status_code == 200
+        finalized = client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/finalize",
+            headers=headers,
+            json={"recovery_run_id": verified.json()["id"]},
+        )
+        assert finalized.status_code == 200
+        assert finalized.json()["status"] == "resolved"
+        incident_detail = client.get(f"/api/v1/incidents/{incident_id}", headers=headers)
+        assert incident_detail.status_code == 200
+        assert incident_detail.json()["status"] == "resolved"
         with SessionLocal() as db:
             actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
             assert "incident.recovery.verification_completed" in actions
             assert "incident.replay.completed" in actions
+            assert "incident.recovery.evaluated" in actions
+            assert "incident.recovery.finalized" in actions
     finally:
         with SessionLocal() as db:
             if user_id:

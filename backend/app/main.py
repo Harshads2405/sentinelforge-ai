@@ -188,6 +188,15 @@ class RecoveryVerificationRequest(BaseModel):
 class ReplayRequest(BaseModel):
     idempotency_key: str = Field(min_length=8, max_length=120)
 
+class RecoveryEvaluationRequest(BaseModel):
+    replay_run_id: str
+    status: str = Field(pattern="^(accepted|rejected)$")
+    summary: str = Field(min_length=3, max_length=20000)
+    scores: dict = Field(default_factory=dict)
+
+class RecoveryFinalizeRequest(BaseModel):
+    recovery_run_id: str
+
 class AnalysisRunResponse(BaseModel):
     id: str
     incident_id: str
@@ -1131,6 +1140,60 @@ def get_replay_run(replay_run_id: str, user: User = Depends(current_user), db: S
         raise HTTPException(status_code=404, detail="Replay run not found")
     _project_access(db, user, str(replay.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     return {"id": str(replay.id), "incident_id": str(replay.incident_id), "status": replay.status, "read_only": replay.read_only, "source_snapshot": replay.source_snapshot, "result": replay.result, "started_at": replay.started_at, "completed_at": replay.completed_at}
+
+@app.post("/api/v1/recovery-runs/{recovery_run_id}/evaluate", tags=["recovery"])
+def evaluate_recovery(recovery_run_id: str, payload: RecoveryEvaluationRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    recovery = db.get(RecoveryRun, recovery_run_id)
+    if not recovery:
+        raise HTTPException(status_code=404, detail="Recovery run not found")
+    project, _ = _project_access(db, user, str(recovery.project_id), _role_set(Role.ADMIN, Role.REVIEWER))
+    existing = db.scalar(select(EvaluationResult).where(EvaluationResult.recovery_run_id == recovery.id))
+    if existing:
+        return {"id": str(existing.id), "recovery_run_id": str(existing.recovery_run_id), "replay_run_id": str(existing.replay_run_id) if existing.replay_run_id else None, "status": existing.status, "scores": existing.scores, "summary": existing.summary, "idempotent_replay": True}
+    replay = db.get(ReplayRun, payload.replay_run_id)
+    if not replay or replay.project_id != recovery.project_id or replay.incident_id != recovery.incident_id:
+        raise HTTPException(status_code=404, detail="Replay run not found for this recovery run")
+    if recovery.status != "passed":
+        raise HTTPException(status_code=409, detail="Recovery verification must pass before evaluation")
+    if replay.status != "passed" or not replay.read_only:
+        raise HTTPException(status_code=409, detail="A passed read-only replay is required before evaluation")
+    evaluation = EvaluationResult(project_id=project.id, incident_id=recovery.incident_id, recovery_run_id=recovery.id, replay_run_id=replay.id, evaluated_by_user_id=user.id, status=payload.status, scores=payload.scores, summary=payload.summary)
+    db.add(evaluation); db.flush()
+    db.add(TimelineEntry(incident_id=recovery.incident_id, event_type="recovery_evaluated", source="recovery", source_id=str(evaluation.id), summary={"status": payload.status, "recovery_run_id": str(recovery.id), "replay_run_id": str(replay.id), "scores": payload.scores}, occurred_at=datetime.now(timezone.utc)))
+    _audit(db, user.id, project.organization_id, "incident.recovery.evaluated", "success", request_id=request.headers.get("x-request-id"), details={"recovery_run_id": str(recovery.id), "replay_run_id": str(replay.id), "status": payload.status}, project_id=project.id, target_type="evaluation_result", target_id=str(evaluation.id))
+    db.commit()
+    return {"id": str(evaluation.id), "recovery_run_id": str(recovery.id), "replay_run_id": str(replay.id), "status": evaluation.status, "scores": evaluation.scores, "summary": evaluation.summary}
+
+@app.get("/api/v1/recovery-runs/{recovery_run_id}/evaluation", tags=["recovery"])
+def get_recovery_evaluation(recovery_run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    recovery = db.get(RecoveryRun, recovery_run_id)
+    if not recovery:
+        raise HTTPException(status_code=404, detail="Recovery run not found")
+    _project_access(db, user, str(recovery.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    evaluation = db.scalar(select(EvaluationResult).where(EvaluationResult.recovery_run_id == recovery.id))
+    if not evaluation:
+        raise HTTPException(status_code=404, detail="Recovery evaluation not found")
+    return {"id": str(evaluation.id), "recovery_run_id": str(evaluation.recovery_run_id), "replay_run_id": str(evaluation.replay_run_id) if evaluation.replay_run_id else None, "status": evaluation.status, "scores": evaluation.scores, "summary": evaluation.summary, "evaluated_by_user_id": str(evaluation.evaluated_by_user_id) if evaluation.evaluated_by_user_id else None, "created_at": evaluation.created_at}
+
+@app.post("/api/v1/incidents/{incident_id}/recovery/finalize", tags=["recovery"])
+def finalize_incident_recovery(incident_id: str, payload: RecoveryFinalizeRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.REVIEWER))
+    recovery = db.get(RecoveryRun, payload.recovery_run_id)
+    if not recovery or recovery.project_id != project.id or recovery.incident_id != incident.id:
+        raise HTTPException(status_code=404, detail="Recovery run not found for this incident")
+    evaluation = db.scalar(select(EvaluationResult).where(EvaluationResult.recovery_run_id == recovery.id))
+    if not evaluation or evaluation.status != "accepted":
+        raise HTTPException(status_code=409, detail="An accepted recovery evaluation is required")
+    if incident.status == "resolved":
+        return {"id": str(incident.id), "status": incident.status, "idempotent_replay": True}
+    previous_status = incident.status
+    incident.status = "resolved"
+    incident.updated_at = datetime.now(timezone.utc)
+    db.add(IncidentEvent(incident_id=incident.id, event_type="status_changed", actor_user_id=user.id, details={"status": "resolved", "reason": "recovery_finalized", "recovery_run_id": str(recovery.id), "evaluation_id": str(evaluation.id)}))
+    db.add(TimelineEntry(incident_id=incident.id, event_type="recovery_finalized", source="recovery", source_id=str(recovery.id), summary={"previous_status": previous_status, "status": "resolved", "evaluation_id": str(evaluation.id)}, occurred_at=datetime.now(timezone.utc)))
+    _audit(db, user.id, project.organization_id, "incident.recovery.finalized", "success", request_id=request.headers.get("x-request-id"), details={"recovery_run_id": str(recovery.id), "evaluation_id": str(evaluation.id), "previous_status": previous_status}, project_id=project.id, target_type="incident", target_id=str(incident.id))
+    db.commit()
+    return {"id": str(incident.id), "status": incident.status, "recovery_run_id": str(recovery.id), "evaluation_id": str(evaluation.id)}
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
