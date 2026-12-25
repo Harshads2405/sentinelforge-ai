@@ -21,6 +21,11 @@ def _db_available() -> bool:
     except Exception:
         return False
 
+def _skip_db_test() -> bool:
+    if os.getenv("SENTINELFORGE_REQUIRE_POSTGRES_TESTS") == "1":
+        return False
+    return not _db_available()
+
 
 def test_rate_limit_uses_local_fallback(monkeypatch):
     class FailingRedis:
@@ -87,7 +92,7 @@ def test_validation_execution_timeout_redacts_output(monkeypatch):
     assert result["workspace_metadata"]["workspace_destroyed"] is True
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_incident_analysis_persists_redacted_run(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     seen_context = {}
@@ -178,7 +183,7 @@ def test_evidence_redaction_removes_credentials():
     assert redacted == {"password": "[REDACTED]", "nested": {"api_key": "[REDACTED]", "message": "Authorization: Bearer [REDACTED]"}}
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"investigation-admin-{uuid4().hex[:8]}@example.com"
@@ -245,7 +250,7 @@ def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_repository_sync_context_and_remediation_plan(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     monkeypatch.setattr(main, "sync_repository", lambda *args, **kwargs: {"commit_sha": "abc123", "metadata": {"files": [{"path": "services/checkout/pool.py", "language": "python"}], "file_count": 1, "excluded_count": 2, "languages": {"python": 1}, "frameworks": ["pyproject.toml"], "services": ["checkout"], "workspace_destroyed": True}})
@@ -295,7 +300,7 @@ def test_repository_sync_context_and_remediation_plan(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_repository_cross_project_isolation(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     first_email = f"repo-owner-{uuid4().hex[:8]}@example.com"
@@ -345,7 +350,7 @@ def test_repository_cross_project_isolation(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_proposal_approval_requires_review_and_independent_reviewer(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     monkeypatch.setattr(main, "generate_incident_analysis", lambda context: {"summary": "safe change", "root_cause": "bounded pool", "candidate_paths": ["services/checkout/pool.py"], "patch_diff": "diff --git a/services/checkout/pool.py b/services/checkout/pool.py\n--- a/services/checkout/pool.py\n+++ b/services/checkout/pool.py\n@@\n-old\n+new\n", "rationale": "Bound the pool.", "test_strategy": "Run checkout tests.", "rollback_strategy": "Revert the commit.", "risk": "low", "confidence": 0.9})
@@ -432,7 +437,7 @@ def test_proposal_approval_requires_review_and_independent_reviewer(monkeypatch)
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_recovery_verification_and_read_only_replay(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     email = f"recovery-{uuid4().hex[:8]}@example.com"
@@ -584,7 +589,146 @@ def test_recovery_verification_and_read_only_replay(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_recovery_failure_and_timeout_do_not_allow_finalization():
+    email = f"recovery-failure-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    user_id = None
+    project_id = None
+    incident_id = None
+    try:
+        registered = client.post(
+            "/api/v1/auth/register",
+            json={"email": email, "password": password, "organization_name": "Recovery Failure Org"},
+        )
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            user_id = user.id
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        project_response = client.post(
+            "/api/v1/projects",
+            headers=headers,
+            json={"name": "Recovery Failure Project", "organization_id": str(organization_id)},
+        )
+        assert project_response.status_code == 201
+        project_id = project_response.json()["id"]
+        incident_response = client.post(
+            f"/api/v1/projects/{project_id}/incidents",
+            headers=headers,
+            json={"title": "Failed recovery incident", "fingerprint": f"failure-{uuid4().hex}"},
+        )
+        assert incident_response.status_code == 201
+        incident_id = incident_response.json()["id"]
+        with SessionLocal() as db:
+            failed = RemediationExecution(project_id=project_id, incident_id=incident_id, status="failed", command="python_pytest", exit_code=1, stdout="FAIL", stderr="assertion failed", workspace_metadata={"workspace_destroyed": True})
+            timed_out = RemediationExecution(project_id=project_id, incident_id=incident_id, status="failed", command="node_test", exit_code=None, stdout="", stderr="timeout", workspace_metadata={"timed_out": True, "workspace_destroyed": True})
+            db.add_all([failed, timed_out])
+            db.commit()
+            failed_id, timeout_id = str(failed.id), str(timed_out.id)
+        failed_recovery = client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/verify",
+            headers=headers,
+            json={"idempotency_key": f"failed-{uuid4().hex}", "execution_id": failed_id},
+        )
+        assert failed_recovery.status_code == 201
+        assert failed_recovery.json()["status"] == "failed"
+        assert failed_recovery.json()["result"]["ready_for_resolution"] is False
+        timeout_recovery = client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/verify",
+            headers=headers,
+            json={"idempotency_key": f"timeout-{uuid4().hex}", "execution_id": timeout_id},
+        )
+        assert timeout_recovery.status_code == 201
+        assert timeout_recovery.json()["status"] == "failed"
+        assert client.post(
+            f"/api/v1/incidents/{incident_id}/recovery/finalize",
+            headers=headers,
+            json={"recovery_run_id": failed_recovery.json()["id"]},
+        ).status_code == 409
+        assert client.get(f"/api/v1/incidents/{incident_id}", headers=headers).json()["status"] == "open"
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_recovery_and_replay_are_isolated_across_projects():
+    password = "CorrectHorseBattery12!"
+    first_email = f"recovery-isolation-one-{uuid4().hex[:8]}@example.com"
+    second_email = f"recovery-isolation-two-{uuid4().hex[:8]}@example.com"
+    first_client = TestClient(main.app)
+    second_client = TestClient(main.app)
+    organization_ids = []
+    user_ids = []
+    project_ids = []
+    try:
+        first = first_client.post("/api/v1/auth/register", json={"email": first_email, "password": password, "organization_name": "Recovery Isolation One"})
+        second = second_client.post("/api/v1/auth/register", json={"email": second_email, "password": password, "organization_name": "Recovery Isolation Two"})
+        assert first.status_code == 201 and second.status_code == 201
+        first_headers = {"Authorization": f"Bearer {first.json()['access_token']}"}
+        second_headers = {"Authorization": f"Bearer {second.json()['access_token']}"}
+        with SessionLocal() as db:
+            first_user = db.scalar(select(User).where(User.email_normalized == first_email))
+            second_user = db.scalar(select(User).where(User.email_normalized == second_email))
+            user_ids.extend([first_user.id, second_user.id])
+            first_org = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == first_user.id))
+            second_org = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == second_user.id))
+            organization_ids.extend([first_org, second_org])
+        first_project = first_client.post("/api/v1/projects", headers=first_headers, json={"name": "Isolation One", "organization_id": str(first_org)})
+        second_project = second_client.post("/api/v1/projects", headers=second_headers, json={"name": "Isolation Two", "organization_id": str(second_org)})
+        assert first_project.status_code == 201 and second_project.status_code == 201
+        first_project_id, second_project_id = first_project.json()["id"], second_project.json()["id"]
+        project_ids.extend([first_project_id, second_project_id])
+        first_incident = first_client.post(f"/api/v1/projects/{first_project_id}/incidents", headers=first_headers, json={"title": "Private incident one", "fingerprint": f"private-one-{uuid4().hex}"})
+        second_incident = second_client.post(f"/api/v1/projects/{second_project_id}/incidents", headers=second_headers, json={"title": "Private incident two", "fingerprint": f"private-two-{uuid4().hex}"})
+        assert first_incident.status_code == 201 and second_incident.status_code == 201
+        assert first_client.get(f"/api/v1/incidents/{second_incident.json()['id']}", headers=first_headers).status_code == 403
+        assert first_client.post(f"/api/v1/incidents/{second_incident.json()['id']}/replay", headers=first_headers, json={"idempotency_key": f"cross-{uuid4().hex}"}).status_code == 403
+        with SessionLocal() as db:
+            foreign_execution = RemediationExecution(project_id=second_project_id, incident_id=second_incident.json()["id"], status="passed", exit_code=0, command="python_compile", workspace_metadata={"workspace_destroyed": True})
+            db.add(foreign_execution)
+            db.commit()
+            foreign_execution_id = str(foreign_execution.id)
+        assert first_client.post(
+            f"/api/v1/incidents/{first_incident.json()['id']}/recovery/verify",
+            headers=first_headers,
+            json={"idempotency_key": f"cross-recovery-{uuid4().hex}", "execution_id": foreign_execution_id},
+        ).status_code == 404
+    finally:
+        with SessionLocal() as db:
+            for user_id in user_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            for organization_id in organization_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+            for user_id in user_ids:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            for organization_id in organization_ids:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"
@@ -655,7 +799,7 @@ def test_project_rbac_and_organization_membership(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_telemetry_api_key_scope_revocation_and_audit(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     email = f"telemetry-key-{uuid4().hex[:8]}@example.com"
@@ -717,7 +861,7 @@ def test_telemetry_api_key_scope_revocation_and_audit(monkeypatch):
             db.commit()
 
 
-@pytest.mark.skipif(not _db_available(), reason="PostgreSQL is not available")
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_authentication_acceptance_flow(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     email = f"auth-test-{uuid4().hex[:10]}@example.com"

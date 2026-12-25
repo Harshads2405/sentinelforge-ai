@@ -12,6 +12,7 @@ jobs:
       JWT_SECRET: ci-only-secret-that-is-longer-than-32-characters
       DATABASE_URL: postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge
       APP_ENV: test
+      SENTINELFORGE_REQUIRE_POSTGRES_TESTS: "1"
     services:
       postgres:
         image: postgres:16
