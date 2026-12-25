@@ -17,7 +17,7 @@ import redis
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 from sqlalchemy import func, or_, select
@@ -73,6 +73,13 @@ async def request_id_middleware(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or str(uuid4())
     request.state.request_id = request_id
     started = time.perf_counter()
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > settings.max_request_bytes:
+        response = JSONResponse(status_code=413, content={"detail": "Request body exceeds the configured limit"})
+        response.headers["x-request-id"] = request_id
+        response.headers["x-content-type-options"] = "nosniff"
+        response.headers["x-frame-options"] = "DENY"
+        return response
     try:
         response = await call_next(request)
     except Exception:
@@ -87,6 +94,15 @@ async def request_id_middleware(request: Request, call_next):
             REQUEST_COUNT.labels(request.method, path, str(response.status_code)).inc()
         logger.info(json.dumps({"event": "http_request", "request_id": request_id, "method": request.method, "path": path, "status": response.status_code if 'response' in locals() else 500, "duration_ms": round(elapsed * 1000, 2)}))
     response.headers["x-request-id"] = request_id
+    if settings.security_headers_enabled:
+        response.headers["x-content-type-options"] = "nosniff"
+        response.headers["x-frame-options"] = "DENY"
+        response.headers["referrer-policy"] = "no-referrer"
+        response.headers["permissions-policy"] = "camera=(), microphone=(), geolocation=()"
+        if settings.app_env.strip().lower() == "production":
+            response.headers["strict-transport-security"] = "max-age=31536000; includeSubDomains"
+    if request.url.path.startswith("/api/v1/auth"):
+        response.headers["cache-control"] = "no-store"
     return response
 
 if FastAPIInstrumentor:

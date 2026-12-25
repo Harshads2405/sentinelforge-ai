@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     smtp_use_tls: bool = True
     ses_region: str | None = None
+    max_request_bytes: int = 1_048_576
+    security_headers_enabled: bool = True
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
@@ -60,6 +62,12 @@ class Settings(BaseSettings):
                 raise ValueError("SMTP production email requires SMTP_HOST")
             if self.email_provider == "ses" and not self.ses_region:
                 raise ValueError("SES production email requires SES_REGION")
+            if not self.frontend_origin.startswith("https://"):
+                raise ValueError("FRONTEND_ORIGIN must use HTTPS in production")
+            if not self.email_action_base_url.startswith("https://"):
+                raise ValueError("EMAIL_ACTION_BASE_URL must use HTTPS in production")
+        if self.max_request_bytes < 1024 or self.max_request_bytes > 10_485_760:
+            raise ValueError("MAX_REQUEST_BYTES must be between 1024 and 10485760")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

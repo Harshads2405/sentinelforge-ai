@@ -11,6 +11,7 @@ from app import main
 from app import email_service
 from app import execution_service
 from app import repository_indexer
+from app.config import Settings
 from app.db import SessionLocal
 from app.models import ApiKey, AuditEvent, ExternalIdentity, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
@@ -86,6 +87,24 @@ def test_production_email_fails_closed_without_provider(monkeypatch):
     monkeypatch.setattr(main.settings, "email_provider", "disabled")
     with pytest.raises(email_service.EmailDeliveryError):
         email_service.send_email("person@example.com", "Subject", "body", "<p>body</p>", main.settings)
+
+
+def test_production_configuration_requires_secure_origins_and_email():
+    with pytest.raises(ValueError):
+        Settings(app_env="production", jwt_secret="x" * 48, frontend_origin="http://localhost:3000", email_provider="disabled")
+    settings = Settings(app_env="production", jwt_secret="x" * 48, frontend_origin="https://app.example.com", email_provider="smtp", email_from="security@example.com", email_action_base_url="https://app.example.com", smtp_host="smtp.example.com")
+    assert settings.max_request_bytes == 1_048_576
+
+
+def test_security_headers_and_request_size_limit(monkeypatch):
+    monkeypatch.setattr(main.settings, "max_request_bytes", 1024)
+    client = TestClient(main.app)
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert health.headers["x-frame-options"] == "DENY"
+    assert health.headers["referrer-policy"] == "no-referrer"
+    assert client.post("/api/v1/auth/login", content="x" * 2048, headers={"content-type": "application/json"}).status_code == 413
 
 
 def test_repository_secret_provider_returns_only_configured_token(monkeypatch):
