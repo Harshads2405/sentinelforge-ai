@@ -729,6 +729,70 @@ def test_recovery_and_replay_are_isolated_across_projects():
 
 
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_day7_email_verification_password_reset_and_session_management(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    email = f"day7-identity-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    new_password = "NewCorrectHorseBattery34!"
+    client = TestClient(main.app)
+    organization_id = None
+    user_id = None
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Day 7 Identity Org"})
+        assert registered.status_code == 201
+        access_token = registered.json()["access_token"]
+        headers = {"Authorization": f"Bearer {access_token}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            user_id = user.id
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        monkeypatch.setattr(main.settings, "require_email_verification", True)
+        blocked = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+        assert blocked.status_code == 403
+        monkeypatch.setattr(main.settings, "require_email_verification", False)
+        verification_request = client.post("/api/v1/auth/email-verification/request", json={"email": email})
+        assert verification_request.status_code == 200
+        verification_token = verification_request.json()["verification_token"]
+        assert verification_token
+        verified = client.post("/api/v1/auth/email-verification/confirm", json={"token": verification_token})
+        assert verified.status_code == 200 and verified.json()["status"] == "verified"
+        assert client.post("/api/v1/auth/email-verification/confirm", json={"token": verification_token}).status_code == 400
+        reset_request = client.post("/api/v1/auth/password-reset/request", json={"email": email})
+        assert reset_request.status_code == 200
+        reset_token = reset_request.json()["reset_token"]
+        assert reset_token
+        reset = client.post("/api/v1/auth/password-reset/confirm", json={"token": reset_token, "new_password": new_password})
+        assert reset.status_code == 200 and reset.json()["sessions_revoked"] is True
+        assert client.post("/api/v1/auth/password-reset/confirm", json={"token": reset_token, "new_password": password}).status_code == 400
+        login = client.post("/api/v1/auth/login", json={"email": email, "password": new_password})
+        assert login.status_code == 200
+        current_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        sessions = client.get("/api/v1/auth/sessions", headers=current_headers)
+        assert sessions.status_code == 200 and sessions.json()["sessions"]
+        active_session = next(item for item in sessions.json()["sessions"] if item["active"])
+        revoked = client.delete(f"/api/v1/auth/sessions/{active_session['id']}", headers=current_headers)
+        assert revoked.status_code == 200 and revoked.json()["status"] == "session_revoked"
+        listed = client.get("/api/v1/auth/sessions", headers=current_headers)
+        assert listed.status_code == 200
+        assert any(item["id"] == active_session["id"] and not item["active"] for item in listed.json()["sessions"])
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"

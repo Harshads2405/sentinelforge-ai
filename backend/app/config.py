@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     login_rate_window_seconds: int = 60
     failed_password_threshold: int = 5
     login_lockout_minutes: int = 15
+    require_email_verification: bool = False
+    email_verification_minutes: int = 60
+    password_reset_minutes: int = 30
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None

@@ -19,7 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .recovery_service import build_replay_snapshot, verify_validation_execution
@@ -105,6 +105,15 @@ def _secure_cookies() -> bool:
 class Credentials(BaseModel):
     email: str = Field(min_length=3)
     password: str = Field(min_length=12)
+
+class AccountEmailRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+
+class AccountTokenConfirm(BaseModel):
+    token: str = Field(min_length=20, max_length=200)
+
+class PasswordResetConfirm(AccountTokenConfirm):
+    new_password: str = Field(min_length=12, max_length=256)
 
 class Registration(Credentials):
     organization_name: str = Field(min_length=2, max_length=120)
@@ -241,6 +250,22 @@ def _new_refresh_token(db: Session, user: User, family=None, parent=None, reques
     db.add(record)
     db.flush()
     return raw, record
+
+def _new_account_token(db: Session, user: User, purpose: str, minutes: int, request: Request | None = None) -> tuple[str, AccountToken]:
+    raw = secrets.token_urlsafe(48)
+    record = AccountToken(user_id=user.id, purpose=purpose, token_hash=hashlib.sha256(raw.encode()).hexdigest(), expires_at=datetime.now(timezone.utc) + timedelta(minutes=minutes), requested_ip=request.client.host if request and request.client else None, user_agent=request.headers.get("user-agent") if request else None)
+    db.add(record)
+    db.flush()
+    return raw, record
+
+def _account_token_for_use(db: Session, raw_token: str, purpose: str) -> AccountToken:
+    record = db.scalar(select(AccountToken).where(AccountToken.token_hash == hashlib.sha256(raw_token.encode()).hexdigest(), AccountToken.purpose == purpose, AccountToken.consumed_at.is_(None)))
+    if not record or record.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="Invalid or expired account token")
+    return record
+
+def _development_token(raw_token: str) -> str | None:
+    return raw_token if settings.app_env.strip().lower() in {"development", "test"} else None
 
 def _api_key_hash(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
@@ -422,6 +447,10 @@ def login(credentials: Credentials, request: Request, response: Response, db: Se
         _audit(db, user.id, _organization_id(db, user.id), "auth.login.inactive", "rejected", request.headers.get("x-request-id"))
         db.commit()
         raise HTTPException(status_code=401, detail="Invalid email or password")
+    if user and settings.require_email_verification and not user.is_verified:
+        _audit(db, user.id, _organization_id(db, user.id), "auth.login.unverified", "rejected", request.headers.get("x-request-id"))
+        db.commit()
+        raise HTTPException(status_code=403, detail="Email verification required")
     if not user or not password_hash.verify(credentials.password, user.password_hash):
         if user:
             user.failed_login_attempts += 1
@@ -500,6 +529,84 @@ def logout_all(response: Response, user: User = Depends(current_user), db: Sessi
     db.commit()
     response.delete_cookie("sentinelforge_refresh")
     return {"status": "logged_out_all_sessions"}
+
+@app.post("/api/v1/auth/email-verification/request", tags=["auth"])
+def request_email_verification(payload: AccountEmailRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    normalized = payload.email.strip().lower()
+    user = db.scalar(select(User).where(User.email_normalized == normalized))
+    response = {"status": "accepted", "verification_token": None}
+    if user and not user.is_verified:
+        now = datetime.now(timezone.utc)
+        for pending in db.scalars(select(AccountToken).where(AccountToken.user_id == user.id, AccountToken.purpose == "email_verification", AccountToken.consumed_at.is_(None))):
+            pending.consumed_at = now
+        raw, _ = _new_account_token(db, user, "email_verification", settings.email_verification_minutes, request)
+        _audit(db, user.id, _organization_id(db, user.id), "auth.email_verification.requested", "success", request.headers.get("x-request-id"))
+        db.commit()
+        response["verification_token"] = _development_token(raw)
+    return response
+
+@app.post("/api/v1/auth/email-verification/confirm", tags=["auth"])
+def confirm_email_verification(payload: AccountTokenConfirm, request: Request, db: Session = Depends(get_db)) -> dict:
+    token = _account_token_for_use(db, payload.token, "email_verification")
+    user = db.get(User, token.user_id)
+    if not user:
+        raise HTTPException(status_code=400, detail="Invalid account token")
+    token.consumed_at = datetime.now(timezone.utc)
+    user.is_verified = True
+    _audit(db, user.id, _organization_id(db, user.id), "auth.email_verification.completed", "success", request.headers.get("x-request-id"))
+    db.commit()
+    return {"status": "verified", "user_id": str(user.id)}
+
+@app.post("/api/v1/auth/password-reset/request", tags=["auth"])
+def request_password_reset(payload: AccountEmailRequest, request: Request, db: Session = Depends(get_db)) -> dict:
+    normalized = payload.email.strip().lower()
+    user = db.scalar(select(User).where(User.email_normalized == normalized))
+    response = {"status": "accepted", "reset_token": None}
+    if user:
+        now = datetime.now(timezone.utc)
+        for pending in db.scalars(select(AccountToken).where(AccountToken.user_id == user.id, AccountToken.purpose == "password_reset", AccountToken.consumed_at.is_(None))):
+            pending.consumed_at = now
+        raw, _ = _new_account_token(db, user, "password_reset", settings.password_reset_minutes, request)
+        _audit(db, user.id, _organization_id(db, user.id), "auth.password_reset.requested", "success", request.headers.get("x-request-id"))
+        db.commit()
+        response["reset_token"] = _development_token(raw)
+    return response
+
+@app.post("/api/v1/auth/password-reset/confirm", tags=["auth"])
+def confirm_password_reset(payload: PasswordResetConfirm, request: Request, db: Session = Depends(get_db)) -> dict:
+    token = _account_token_for_use(db, payload.token, "password_reset")
+    user = db.get(User, token.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(status_code=400, detail="Invalid account token")
+    now = datetime.now(timezone.utc)
+    token.consumed_at = now
+    user.password_hash = password_hash.hash(payload.new_password)
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    user.token_version += 1
+    for session in db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id, RefreshToken.revoked_at.is_(None))):
+        session.revoked_at = now
+        session.revocation_reason = "password-reset"
+    _audit(db, user.id, _organization_id(db, user.id), "auth.password_reset.completed", "success", request.headers.get("x-request-id"))
+    db.commit()
+    return {"status": "password_reset", "sessions_revoked": True}
+
+@app.get("/api/v1/auth/sessions", tags=["auth"])
+def list_auth_sessions(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    sessions = db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id).order_by(RefreshToken.issued_at.desc()).limit(50)).all()
+    return {"sessions": [{"id": str(session.id), "user_agent": session.user_agent, "ip_address": session.ip_address, "issued_at": session.issued_at, "expires_at": session.expires_at, "revoked_at": session.revoked_at, "revocation_reason": session.revocation_reason, "active": session.revoked_at is None and session.expires_at > datetime.now(timezone.utc)} for session in sessions]}
+
+@app.delete("/api/v1/auth/sessions/{session_id}", tags=["auth"])
+def revoke_auth_session(session_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    session = db.get(RefreshToken, session_id)
+    if not session or session.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if session.revoked_at is None:
+        session.revoked_at = datetime.now(timezone.utc)
+        session.revocation_reason = "session-revoked"
+        _audit(db, user.id, _organization_id(db, user.id), "auth.session.revoked", "success", request.headers.get("x-request-id"), details={"session_id": str(session.id)})
+        db.commit()
+    return {"status": "session_revoked", "session_id": str(session.id)}
 
 @app.get("/api/v1/projects", tags=["projects"])
 def list_projects(user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
