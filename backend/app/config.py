@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     max_request_bytes: int = 1_048_576
     security_headers_enabled: bool = True
     ollama_embedding_model: str = "nomic-embed-text"
+    ollama_embedding_timeout_seconds: int = 30
+    ollama_embedding_max_attempts: int = 3
+    ollama_embedding_retry_backoff_seconds: float = 0.25
     rag_enabled: bool = False
     rag_embedding_dimensions: int = 768
     rag_top_k: int = 8
@@ -76,6 +79,12 @@ class Settings(BaseSettings):
             raise ValueError("MAX_REQUEST_BYTES must be between 1024 and 10485760")
         if self.rag_embedding_dimensions != 768:
             raise ValueError("RAG_EMBEDDING_DIMENSIONS must be 768 for the configured pgvector schema")
+        if self.ollama_embedding_max_attempts < 1 or self.ollama_embedding_max_attempts > 5:
+            raise ValueError("OLLAMA_EMBEDDING_MAX_ATTEMPTS must be between 1 and 5")
+        if self.ollama_embedding_timeout_seconds < 1 or self.ollama_embedding_timeout_seconds > 120:
+            raise ValueError("OLLAMA_EMBEDDING_TIMEOUT_SECONDS must be between 1 and 120")
+        if self.ollama_embedding_retry_backoff_seconds < 0 or self.ollama_embedding_retry_backoff_seconds > 10:
+            raise ValueError("OLLAMA_EMBEDDING_RETRY_BACKOFF_SECONDS must be between 0 and 10")
         if self.rag_top_k < 1 or self.rag_top_k > 50:
             raise ValueError("RAG_TOP_K must be between 1 and 50")
         if self.rag_chunk_overlap < 0 or self.rag_chunk_overlap >= self.rag_chunk_size:

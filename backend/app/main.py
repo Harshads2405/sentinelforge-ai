@@ -31,7 +31,7 @@ from .execution_service import ValidationExecutionError, allowed_test_profiles, 
 from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
 from .email_service import EmailDeliveryError, send_password_reset_email, send_verification_email
-from .rag_service import EmbeddingProviderError, content_hash, embed_text, search_knowledge_chunks, split_document
+from .rag_service import EmbeddingProviderError, content_hash, embed_text, ingest_knowledge_source, search_knowledge_chunks, split_document
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -292,6 +292,68 @@ def _redact_evidence(value):
     if isinstance(value, str):
         return re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", value)
     return value
+
+
+def _auto_ingest_knowledge(
+    db: Session,
+    *,
+    project: Project,
+    user: User,
+    source_type: str,
+    source_reference: str,
+    content: str,
+    title: str,
+    metadata: dict | None = None,
+    request_id: str | None = None,
+    repository_snapshot_id=None,
+) -> KnowledgeDocument | None:
+    """Best-effort ingestion for operational records already being committed.
+
+    Automatic indexing is feature-gated and isolated by the RAG service's nested
+    transaction. A provider failure is audited but never makes the source API
+    fail or rolls back the source record itself.
+    """
+    if not settings.rag_enabled:
+        return None
+    try:
+        document, chunk_count, deduplicated = ingest_knowledge_source(
+            db,
+            project_id=project.id,
+            source_type=source_type,
+            source_reference=source_reference,
+            content=content,
+            title=title,
+            metadata=metadata,
+            created_by_user_id=user.id,
+            repository_snapshot_id=repository_snapshot_id,
+            settings=settings,
+        )
+    except (EmbeddingProviderError, ValueError, IntegrityError) as error:
+        _audit(
+            db,
+            user.id,
+            project.organization_id,
+            "knowledge.auto_ingestion_failed",
+            "failure",
+            request_id=request_id,
+            details={"source_type": source_type, "source_reference": source_reference[:512], "reason": type(error).__name__},
+            project_id=project.id,
+            target_type="knowledge_source",
+        )
+        return None
+    _audit(
+        db,
+        user.id,
+        project.organization_id,
+        "knowledge.auto_ingested",
+        "success",
+        request_id=request_id,
+        details={"document_id": str(document.id), "source_type": source_type, "chunk_count": chunk_count, "deduplicated": deduplicated, "embedding_model": settings.ollama_embedding_model},
+        project_id=project.id,
+        target_type="knowledge_document",
+        target_id=str(document.id),
+    )
+    return document
 
 def _incident_for_access(db: Session, incident_id: str, user: User, roles: set[Role]):
     incident = db.get(Incident, incident_id)
@@ -1239,7 +1301,7 @@ def incident_evidence(incident_id: str, limit: int = Query(default=100, ge=1, le
     return {"evidence": result, "limit": limit, "offset": offset, "total": total}
 
 @app.post("/api/v1/incidents/{incident_id}/evidence", status_code=201, tags=["investigation"])
-def add_incident_evidence(incident_id: str, payload: EvidenceCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def add_incident_evidence(incident_id: str, payload: EvidenceCreate, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
     redacted = _redact_evidence(payload.content)
     canonical = json.dumps(redacted, sort_keys=True, separators=(",", ":"), default=str)
@@ -1251,16 +1313,38 @@ def add_incident_evidence(incident_id: str, payload: EvidenceCreate, user: User 
     item = EvidenceItem(project_id=project.id, incident_id=incident.id, created_by_user_id=user.id, source_type=payload.source_type, source_reference=payload.source_reference, content_hash=content_hash, content=redacted, correlation_id=payload.correlation_id, occurred_at=occurred_at, expires_at=datetime.now(timezone.utc) + timedelta(days=settings.evidence_retention_days))
     db.add(item); db.flush()
     db.add(TimelineEntry(incident_id=incident.id, event_type="evidence_collected", source=payload.source_type, source_id=str(item.id), summary={"source_reference": payload.source_reference, "content_hash": content_hash}, correlation_id=payload.correlation_id, occurred_at=item.occurred_at))
-    _audit(db, user.id, project.organization_id, "investigation.evidence.created", "success", details={"evidence_id": str(item.id), "content_hash": content_hash}, project_id=project.id, target_type="evidence", target_id=str(item.id))
+    _auto_ingest_knowledge(
+        db,
+        project=project,
+        user=user,
+        source_type="incident_evidence",
+        source_reference=f"incident/{incident.id}/evidence/{item.id}",
+        content=json.dumps(redacted, sort_keys=True, default=str),
+        title=f"Evidence: {payload.source_reference}",
+        metadata={"incident_id": str(incident.id), "evidence_id": str(item.id), "source_type": payload.source_type},
+        request_id=request.headers.get("x-request-id"),
+    )
+    _audit(db, user.id, project.organization_id, "investigation.evidence.created", "success", request_id=request.headers.get("x-request-id"), details={"evidence_id": str(item.id), "content_hash": content_hash}, project_id=project.id, target_type="evidence", target_id=str(item.id))
     db.commit()
     return {"id": str(item.id), "content_hash": content_hash, "deduplicated": False}
 
 @app.post("/api/v1/incidents/{incident_id}/notes", status_code=201, tags=["investigation"])
-def add_investigation_note(incident_id: str, payload: InvestigationNoteCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def add_investigation_note(incident_id: str, payload: InvestigationNoteCreate, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER))
     note = InvestigationNote(incident_id=incident.id, project_id=project.id, author_user_id=user.id, body=payload.body.strip())
     db.add(note); db.flush()
-    _audit(db, user.id, project.organization_id, "investigation.note.created", "success", details={"note_id": str(note.id)}, project_id=project.id, target_type="investigation_note", target_id=str(note.id))
+    _auto_ingest_knowledge(
+        db,
+        project=project,
+        user=user,
+        source_type="investigation_note",
+        source_reference=f"incident/{incident.id}/note/{note.id}",
+        content=note.body,
+        title=f"Investigation note for incident {incident.id}",
+        metadata={"incident_id": str(incident.id), "note_id": str(note.id)},
+        request_id=request.headers.get("x-request-id"),
+    )
+    _audit(db, user.id, project.organization_id, "investigation.note.created", "success", request_id=request.headers.get("x-request-id"), details={"note_id": str(note.id)}, project_id=project.id, target_type="investigation_note", target_id=str(note.id))
     db.commit()
     return {"id": str(note.id), "body": note.body, "author_user_id": str(user.id), "created_at": note.created_at}
 
@@ -1307,7 +1391,7 @@ def list_repositories(project_id: str, user: User = Depends(current_user), db: S
     return {"repositories": [{"id": str(item.id), "url": item.url, "provider": item.provider, "default_branch": item.default_branch, "status": item.status, "last_commit_sha": item.last_commit_sha, "last_synced_at": item.last_synced_at} for item in repositories]}
 
 @app.post("/api/v1/repositories/{repository_id}/sync", status_code=202, tags=["repositories"])
-def request_repository_sync(repository_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def request_repository_sync(repository_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     repository = db.get(Repository, repository_id)
     if not repository:
         raise HTTPException(status_code=404, detail="Repository not found")
@@ -1323,6 +1407,19 @@ def request_repository_sync(repository_id: str, user: User = Depends(current_use
         snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="unknown", status="failed", snapshot_metadata={"source": "controlled_sync"}, error_message=str(error)[:1000])
         repository.status = "sync_failed"
     db.add(snapshot); db.flush()
+    if snapshot.status == "completed":
+        _auto_ingest_knowledge(
+            db,
+            project=project,
+            user=user,
+            source_type="repository_snapshot",
+            source_reference=f"repository/{repository.id}/snapshot/{snapshot.id}",
+            content=json.dumps(_redact_evidence(snapshot.snapshot_metadata), sort_keys=True, default=str),
+            title=f"Repository snapshot {snapshot.commit_sha}",
+            metadata={"repository_id": str(repository.id), "commit_sha": snapshot.commit_sha, "file_count": snapshot.snapshot_metadata.get("file_count", 0)},
+            request_id=request.headers.get("x-request-id"),
+            repository_snapshot_id=snapshot.id,
+        )
     _audit(db, user.id, project.organization_id, "repository.sync.requested", "success" if snapshot.status == "completed" else "failure", details={"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status}, project_id=project.id, target_type="repository_snapshot", target_id=str(snapshot.id))
     db.commit()
     return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "status": snapshot.status, "commit_sha": snapshot.commit_sha, "metadata": snapshot.snapshot_metadata, "error": snapshot.error_message}

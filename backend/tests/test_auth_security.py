@@ -14,7 +14,7 @@ from app import execution_service
 from app import repository_indexer
 from app.config import Settings
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, ExternalIdentity, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
+from app.models import ApiKey, AuditEvent, ExternalIdentity, KnowledgeDocument, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -254,6 +254,9 @@ def test_evidence_redaction_removes_credentials():
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.settings, "rag_enabled", True)
+    monkeypatch.setattr(main, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(rag_service, "embed_text", lambda value, settings: [0.1] * 768)
     admin_email = f"investigation-admin-{uuid4().hex[:8]}@example.com"
     reviewer_email = f"investigation-reviewer-{uuid4().hex[:8]}@example.com"
     password = "CorrectHorseBattery12!"
@@ -302,6 +305,9 @@ def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
         with SessionLocal() as db:
             actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
             assert {"investigation.evidence.created", "investigation.note.created", "investigation.assignment.updated"}.issubset(actions)
+            sources = db.scalars(select(KnowledgeDocument.source_type).where(KnowledgeDocument.project_id == project_id)).all()
+            assert {"incident_evidence", "investigation_note"}.issubset(set(sources))
+            assert "knowledge.auto_ingested" in actions
     finally:
         with SessionLocal() as db:
             users = db.scalars(select(User).where(User.email_normalized.in_([admin_email, reviewer_email]))).all()
@@ -321,6 +327,9 @@ def test_investigation_evidence_timeline_notes_assignment_and_rbac(monkeypatch):
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_repository_sync_context_and_remediation_plan(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.settings, "rag_enabled", True)
+    monkeypatch.setattr(main, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(rag_service, "embed_text", lambda value, settings: [0.1] * 768)
     monkeypatch.setattr(main, "sync_repository", lambda *args, **kwargs: {"commit_sha": "abc123", "metadata": {"files": [{"path": "services/checkout/pool.py", "language": "python"}], "file_count": 1, "excluded_count": 2, "languages": {"python": 1}, "frameworks": ["pyproject.toml"], "services": ["checkout"], "workspace_destroyed": True}})
     monkeypatch.setattr(main, "_resolve_repository_secret", lambda ref: None)
     email = f"repo-test-{uuid4().hex[:8]}@example.com"
@@ -342,6 +351,9 @@ def test_repository_sync_context_and_remediation_plan(monkeypatch):
         assert repository.status_code == 201 and repository.json()["credentials_configured"] is True
         sync = client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=headers)
         assert sync.status_code == 202 and sync.json()["status"] == "completed" and sync.json()["commit_sha"] == "abc123"
+        with SessionLocal() as db:
+            snapshot_document = db.scalar(select(KnowledgeDocument).where(KnowledgeDocument.repository_snapshot_id == sync.json()["snapshot_id"]))
+            assert snapshot_document and snapshot_document.source_type == "repository_snapshot" and snapshot_document.status == "embedded"
         incident = client.post(f"/api/v1/projects/{project_id}/incidents", headers=headers, json={"title": "checkout pool failure", "fingerprint": f"repo-{uuid4().hex}"})
         assert incident.status_code == 201
         incident_id = incident.json()["id"]
@@ -1052,6 +1064,92 @@ def test_day9_project_scoped_rag_ingestion_and_search(monkeypatch):
                 user = db.get(User, user_id)
                 if user:
                     db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_day9_full_incident_to_recovery_workflow(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.settings, "rag_enabled", True)
+    monkeypatch.setattr(main, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(rag_service, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(main, "sync_repository", lambda *args, **kwargs: {"commit_sha": "e2e-commit-001", "metadata": {"files": [{"path": "services/checkout/pool.py", "language": "python"}], "file_count": 1, "services": ["checkout"]}})
+    monkeypatch.setattr(main, "_resolve_repository_secret", lambda ref: None)
+    monkeypatch.setattr(main, "generate_incident_analysis", lambda context: {"summary": "safe change", "root_cause": "bounded pool", "candidate_paths": ["services/checkout/pool.py"], "patch_diff": "diff --git a/services/checkout/pool.py b/services/checkout/pool.py\n--- a/services/checkout/pool.py\n+++ b/services/checkout/pool.py\n@@\n-old\n+new\n", "rationale": "Bound the pool.", "test_strategy": "Run checkout tests.", "rollback_strategy": "Revert the commit.", "risk": "low", "confidence": 0.9, "source_citations": []})
+    monkeypatch.setattr(main, "run_validation", lambda *args, **kwargs: {"status": "passed", "exit_code": 0, "stdout": "PASS", "stderr": "", "command": "python_compile", "workspace_metadata": {"workspace_destroyed": True}})
+    password = "CorrectHorseBattery12!"
+    admin_email = f"day9-e2e-admin-{uuid4().hex[:8]}@example.com"
+    reviewer_email = f"day9-e2e-reviewer-{uuid4().hex[:8]}@example.com"
+    admin_client, reviewer_client = TestClient(main.app), TestClient(main.app)
+    organization_id = None
+    project_ids = []
+    user_ids = []
+    try:
+        registered = admin_client.post("/api/v1/auth/register", json={"email": admin_email, "password": password, "organization_name": "Day 9 E2E Org"})
+        assert registered.status_code == 201
+        admin_headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            admin_user = db.scalar(select(User).where(User.email_normalized == admin_email))
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == admin_user.id))
+            user_ids.append(admin_user.id)
+            reviewer = User(email=reviewer_email, email_normalized=reviewer_email, password_hash=main.password_hash.hash(password), is_verified=True)
+            db.add(reviewer); db.flush(); user_ids.append(reviewer.id)
+            db.commit()
+        project = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "Day 9 E2E Project", "organization_id": str(organization_id)})
+        assert project.status_code == 201
+        project_id = project.json()["id"]; project_ids.append(project_id)
+        with SessionLocal() as db:
+            membership = db.scalar(select(ProjectMember).where(ProjectMember.user_id == user_ids[1]))
+            if membership:
+                db.delete(membership)
+            db.add(ProjectMember(project_id=project_id, user_id=user_ids[1], role="reviewer"))
+            db.commit()
+        repository = admin_client.post(f"/api/v1/projects/{project_id}/repositories", headers=admin_headers, json={"url": "https://github.com/example/day9-e2e.git"})
+        assert repository.status_code == 201
+        sync = admin_client.post(f"/api/v1/repositories/{repository.json()['id']}/sync", headers=admin_headers)
+        assert sync.status_code == 202 and sync.json()["status"] == "completed"
+        incident = admin_client.post(f"/api/v1/projects/{project_id}/incidents", headers=admin_headers, json={"title": "Checkout pool failure", "fingerprint": f"e2e-{uuid4().hex}"})
+        assert incident.status_code == 201
+        incident_id = incident.json()["id"]
+        evidence = admin_client.post(f"/api/v1/incidents/{incident_id}/evidence", headers=admin_headers, json={"source_type": "trace", "source_reference": "pool.py", "content": {"message": "pool failure"}})
+        assert evidence.status_code == 201
+        assert admin_client.post(f"/api/v1/incidents/{incident_id}/notes", headers=admin_headers, json={"body": "Reviewed the pool trace."}).status_code == 201
+        run = admin_client.post(f"/api/v1/incidents/{incident_id}/remediation/analyze", headers=admin_headers)
+        assert run.status_code == 201 and run.json()["status"] == "completed"
+        proposal = admin_client.post(f"/api/v1/analysis-runs/{run.json()['id']}/proposal", headers=admin_headers)
+        assert proposal.status_code == 201
+        proposal_id = proposal.json()["id"]
+        assert admin_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=admin_headers, json={"status": "review"}).status_code == 200
+        reviewer_login = reviewer_client.post("/api/v1/auth/login", json={"email": reviewer_email, "password": password})
+        assert reviewer_login.status_code == 200
+        reviewer_headers = {"Authorization": f"Bearer {reviewer_login.json()['access_token']}"}
+        approved = reviewer_client.patch(f"/api/v1/remediation-proposals/{proposal_id}/status", headers=reviewer_headers, json={"status": "approved"})
+        assert approved.status_code == 200
+        execution = admin_client.post(f"/api/v1/remediation-proposals/{proposal_id}/execute", headers=admin_headers, json={"test_profile": "python_compile", "timeout_seconds": 30})
+        assert execution.status_code == 201 and execution.json()["status"] == "passed"
+        recovery = admin_client.post(f"/api/v1/incidents/{incident_id}/recovery/verify", headers=admin_headers, json={"idempotency_key": f"e2e-recovery-{uuid4().hex}", "execution_id": execution.json()["id"]})
+        assert recovery.status_code == 201 and recovery.json()["status"] == "passed"
+        replay = admin_client.post(f"/api/v1/incidents/{incident_id}/replay", headers=admin_headers, json={"idempotency_key": f"e2e-replay-{uuid4().hex}"})
+        assert replay.status_code == 201 and replay.json()["read_only"] is True
+        evaluation = reviewer_client.post(f"/api/v1/recovery-runs/{recovery.json()['id']}/evaluate", headers=reviewer_headers, json={"replay_run_id": replay.json()["id"], "status": "accepted", "summary": "E2E validation passed", "scores": {"recovery": 1, "replay": 1}})
+        assert evaluation.status_code == 200
+        finalized = reviewer_client.post(f"/api/v1/incidents/{incident_id}/recovery/finalize", headers=reviewer_headers, json={"recovery_run_id": recovery.json()["id"]})
+        assert finalized.status_code == 200 and finalized.json()["status"] == "resolved"
+    finally:
+        with SessionLocal() as db:
+            for user_id in user_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+            db.execute(delete(Project).where(Project.id.in_(project_ids)))
+            for user_id in user_ids:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
             db.commit()
 
 

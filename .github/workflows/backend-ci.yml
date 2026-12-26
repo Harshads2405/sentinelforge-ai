@@ -57,3 +57,63 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  operations-validation:
+    runs-on: ubuntu-latest
+    env:
+      JWT_SECRET: ci-only-secret-that-is-longer-than-32-characters
+      DATABASE_URL: postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge
+      PG_DATABASE_URL: postgresql://sentinelforge:sentinelforge@localhost:5432/sentinelforge
+      PG_RESTORE_DATABASE_URL: postgresql://sentinelforge:sentinelforge@localhost:5432/sentinelforge_restore
+      APP_ENV: test
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: sentinelforge
+          POSTGRES_PASSWORD: sentinelforge
+          POSTGRES_DB: sentinelforge
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sentinelforge -d sentinelforge"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+        working-directory: backend
+      - run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - run: alembic upgrade head
+        working-directory: backend
+      - name: Create isolated restore database
+        shell: bash
+        run: PGPASSWORD=sentinelforge psql -h localhost -U sentinelforge -d postgres -c "CREATE DATABASE sentinelforge_restore"
+      - name: Validate PostgreSQL backup and restore
+        shell: pwsh
+        run: |
+          $outputDirectory = Join-Path $env:RUNNER_TEMP "sentinelforge-backup"
+          & "$env:GITHUB_WORKSPACE/ops/backup_postgres.ps1" -DatabaseUrl $env:PG_DATABASE_URL -OutputDirectory $outputDirectory
+          if ($LASTEXITCODE -ne 0) { throw "Backup validation failed" }
+          $backup = Get-ChildItem -LiteralPath $outputDirectory -Filter "*.dump" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $backup) { throw "Backup archive was not produced" }
+          & "$env:GITHUB_WORKSPACE/ops/restore_postgres.ps1" -DatabaseUrl $env:PG_RESTORE_DATABASE_URL -BackupFile $backup.FullName -ConfirmRestore -BackendDirectory "$env:GITHUB_WORKSPACE/backend"
+          if ($LASTEXITCODE -ne 0) { throw "Restore validation failed" }
+      - name: Start API for deployment validation
+        shell: bash
+        working-directory: backend
+        run: |
+          nohup python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > "$RUNNER_TEMP/sentinelforge-api.log" 2>&1 &
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8000/health/live > /dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/sentinelforge-api.log"
+          exit 1
+      - name: Validate deployed API contract
+        shell: pwsh
+        run: ./ops/validate_deployment.ps1 -ApiBaseUrl "http://127.0.0.1:8000"
