@@ -34,7 +34,8 @@ try {
 }
 $previousDatabaseUrl = $env:DATABASE_URL
 try {
-    $env:DATABASE_URL = $DatabaseUrl
+    $alembicDatabaseUrl = $DatabaseUrl -replace '^postgresql://', 'postgresql+psycopg://'
+    $env:DATABASE_URL = $alembicDatabaseUrl
     Push-Location $BackendDirectory
     & alembic upgrade head
     if ($LASTEXITCODE -ne 0) { throw "Alembic upgrade failed after restore" }
