@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     ses_region: str | None = None
     max_request_bytes: int = 1_048_576
     security_headers_enabled: bool = True
+    ollama_embedding_model: str = "nomic-embed-text"
+    rag_embedding_dimensions: int = 768
+    rag_top_k: int = 8
+    rag_chunk_size: int = 1200
+    rag_chunk_overlap: int = 200
     rate_limit_redis_url: str = "redis://localhost:6379/0"
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
@@ -68,6 +73,12 @@ class Settings(BaseSettings):
                 raise ValueError("EMAIL_ACTION_BASE_URL must use HTTPS in production")
         if self.max_request_bytes < 1024 or self.max_request_bytes > 10_485_760:
             raise ValueError("MAX_REQUEST_BYTES must be between 1024 and 10485760")
+        if self.rag_embedding_dimensions != 768:
+            raise ValueError("RAG_EMBEDDING_DIMENSIONS must be 768 for the configured pgvector schema")
+        if self.rag_top_k < 1 or self.rag_top_k > 50:
+            raise ValueError("RAG_TOP_K must be between 1 and 50")
+        if self.rag_chunk_overlap < 0 or self.rag_chunk_overlap >= self.rag_chunk_size:
+            raise ValueError("RAG_CHUNK_OVERLAP must be less than RAG_CHUNK_SIZE")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

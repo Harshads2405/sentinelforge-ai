@@ -12,6 +12,8 @@ Docker is intentionally deferred during local development. The Compose contract 
 
 Ollama is optional for Day 1. Configure `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `.env` when available.
 
+RAG uses a separate embedding model from the generation model. Configure `OLLAMA_EMBEDDING_MODEL=nomic-embed-text` and install/pull that model before ingesting knowledge documents.
+
 ## Acceptance checks
 
 - `GET /health` and `GET /health/live` return service status.

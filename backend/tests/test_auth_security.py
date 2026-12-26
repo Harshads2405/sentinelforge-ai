@@ -1002,6 +1002,57 @@ def test_day7_oidc_authorization_code_linking_and_state_replay(monkeypatch):
 
 
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_day9_project_scoped_rag_ingestion_and_search(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main, "embed_text", lambda value, settings: [0.1] * 768)
+    password = "CorrectHorseBattery12!"
+    admin_email = f"day9-rag-admin-{uuid4().hex[:8]}@example.com"
+    other_email = f"day9-rag-other-{uuid4().hex[:8]}@example.com"
+    admin_client = TestClient(main.app)
+    other_client = TestClient(main.app)
+    user_ids = []
+    organization_ids = []
+    try:
+        admin = admin_client.post("/api/v1/auth/register", json={"email": admin_email, "password": password, "organization_name": "RAG Org"})
+        other = other_client.post("/api/v1/auth/register", json={"email": other_email, "password": password, "organization_name": "Other RAG Org"})
+        assert admin.status_code == 201 and other.status_code == 201
+        admin_headers = {"Authorization": f"Bearer {admin.json()['access_token']}"}
+        other_headers = {"Authorization": f"Bearer {other.json()['access_token']}"}
+        project = admin_client.post("/api/v1/projects", headers=admin_headers, json={"name": "RAG Project"})
+        assert project.status_code == 201
+        project_id = project.json()["id"]
+        ingested = admin_client.post(f"/api/v1/projects/{project_id}/knowledge/documents", headers=admin_headers, json={"source_type": "runbook", "source_reference": "ops/database.md", "title": "Database runbook", "content": "Pool exhaustion recovery. api_key=must-not-be-stored"})
+        assert ingested.status_code == 201 and ingested.json()["status"] == "embedded"
+        search = admin_client.post(f"/api/v1/projects/{project_id}/knowledge/search", headers=admin_headers, json={"query": "pool exhaustion"})
+        assert search.status_code == 200 and len(search.json()["results"]) == 1
+        assert "must-not-be-stored" not in search.json()["results"][0]["content"]
+        assert "[REDACTED]" in search.json()["results"][0]["content"]
+        assert other_client.post(f"/api/v1/projects/{project_id}/knowledge/search", headers=other_headers, json={"query": "pool exhaustion"}).status_code == 403
+        with SessionLocal() as db:
+            admin_user = db.scalar(select(User).where(User.email_normalized == admin_email))
+            other_user = db.scalar(select(User).where(User.email_normalized == other_email))
+            user_ids = [admin_user.id, other_user.id]
+            organization_ids = [m.organization_id for m in admin_user.memberships] + [m.organization_id for m in other_user.memberships]
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.actor_user_id == admin_user.id)).all())
+            assert {"knowledge.document.ingested", "knowledge.search.completed"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            for user_id in user_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            for organization_id in organization_ids:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+                db.execute(delete(Project).where(Project.organization_id == organization_id))
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            for user_id in user_ids:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
 def test_project_rbac_and_organization_membership(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     admin_email = f"rbac-admin-{uuid4().hex[:8]}@example.com"

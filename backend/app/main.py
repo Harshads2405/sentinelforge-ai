@@ -25,12 +25,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, ExternalIdentity, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, ExternalIdentity, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, KnowledgeChunk, KnowledgeDocument, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
 from .analysis_service import build_incident_context, generate_incident_analysis
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
 from .email_service import EmailDeliveryError, send_password_reset_email, send_verification_email
+from .rag_service import EmbeddingProviderError, content_hash, embed_text, split_document
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -222,6 +223,18 @@ class RepositoryCreate(BaseModel):
     provider: str = Field(default="git", max_length=40)
     default_branch: str = Field(default="main", max_length=255)
     credentials_secret_ref: str | None = Field(default=None, max_length=255)
+
+class KnowledgeDocumentCreate(BaseModel):
+    source_type: str = Field(min_length=2, max_length=60)
+    source_reference: str = Field(min_length=1, max_length=512)
+    title: str | None = Field(default=None, max_length=255)
+    content: str = Field(min_length=1, max_length=500000)
+    metadata: dict = Field(default_factory=dict)
+    repository_snapshot_id: str | None = None
+
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=10000)
+    top_k: int | None = Field(default=None, ge=1, le=50)
 
 class RemediationPlanCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
@@ -939,6 +952,56 @@ def list_projects(user: User = Depends(current_user), db: Session = Depends(get_
         .order_by(Project.created_at.desc())
     ).all()
     return {"projects": [{"id": str(p.id), "name": p.name, "slug": p.slug, "repository_url": p.repository_url, "organization_id": str(p.organization_id)} for p in records]}
+
+@app.post("/api/v1/projects/{project_id}/knowledge/documents", status_code=201, tags=["knowledge"])
+def ingest_knowledge_document(project_id: str, payload: KnowledgeDocumentCreate, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
+    snapshot = None
+    if payload.repository_snapshot_id:
+        snapshot = db.get(RepositorySnapshot, payload.repository_snapshot_id)
+        if not snapshot or snapshot.project_id != project.id:
+            raise HTTPException(status_code=400, detail="Repository snapshot does not belong to this project")
+    cleaned_content = _redact_evidence(payload.content)
+    chunks = split_document(cleaned_content)
+    if not chunks:
+        raise HTTPException(status_code=422, detail="Knowledge document has no usable content")
+    digest = content_hash(cleaned_content)
+    document = KnowledgeDocument(project_id=project.id, repository_snapshot_id=snapshot.id if snapshot else None, created_by_user_id=user.id, source_type=payload.source_type.strip(), source_reference=payload.source_reference.strip(), content_hash=digest, title=payload.title.strip() if payload.title else None, document_metadata=_redact_evidence(payload.metadata), status="pending")
+    db.add(document)
+    db.flush()
+    chunk_records = []
+    try:
+        for ordinal, chunk_text in enumerate(chunks):
+            record = KnowledgeChunk(document_id=document.id, project_id=project.id, ordinal=ordinal, content=chunk_text, content_hash=content_hash(chunk_text), embedding=embed_text(chunk_text, settings), embedding_model=settings.ollama_embedding_model, status="embedded")
+            db.add(record)
+            chunk_records.append(record)
+        document.status = "embedded"
+        _audit(db, user.id, project.organization_id, "knowledge.document.ingested", "success", request.headers.get("x-request-id"), details={"document_id": str(document.id), "chunk_count": len(chunk_records), "embedding_model": settings.ollama_embedding_model}, project_id=project.id, target_type="knowledge_document", target_id=str(document.id))
+        db.commit()
+    except EmbeddingProviderError as error:
+        document.status = "failed"
+        document.error_message = f"{type(error).__name__}: embedding provider unavailable"
+        _audit(db, user.id, project.organization_id, "knowledge.document.ingestion_failed", "failure", request.headers.get("x-request-id"), details={"document_id": str(document.id), "reason": "embedding_provider_unavailable"}, project_id=project.id, target_type="knowledge_document", target_id=str(document.id))
+        db.commit()
+        raise HTTPException(status_code=503, detail="Embedding provider unavailable")
+    return {"id": str(document.id), "project_id": str(project.id), "source_type": document.source_type, "source_reference": document.source_reference, "status": document.status, "chunk_count": len(chunk_records), "content_hash": document.content_hash}
+
+@app.post("/api/v1/projects/{project_id}/knowledge/search", tags=["knowledge"])
+def search_knowledge(project_id: str, payload: KnowledgeSearchRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    try:
+        query_embedding = embed_text(_redact_evidence(payload.query), settings)
+    except EmbeddingProviderError:
+        _audit(db, user.id, project.organization_id, "knowledge.search.failed", "failure", request.headers.get("x-request-id"), details={"reason": "embedding_provider_unavailable"}, project_id=project.id, target_type="knowledge_search")
+        db.commit()
+        raise HTTPException(status_code=503, detail="Embedding provider unavailable")
+    top_k = payload.top_k or settings.rag_top_k
+    distance = KnowledgeChunk.embedding.cosine_distance(query_embedding).label("distance")
+    rows = db.execute(select(KnowledgeChunk, KnowledgeDocument, distance).join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id).where(KnowledgeChunk.project_id == project.id, KnowledgeChunk.status == "embedded", KnowledgeDocument.status == "embedded", KnowledgeChunk.embedding.is_not(None)).order_by(distance).limit(top_k)).all()
+    results = [{"chunk_id": str(chunk.id), "document_id": str(document.id), "source_type": document.source_type, "source_reference": document.source_reference, "title": document.title, "content": chunk.content, "score": round(max(0.0, 1.0 - float(distance_value)), 6), "ordinal": chunk.ordinal} for chunk, document, distance_value in rows]
+    _audit(db, user.id, project.organization_id, "knowledge.search.completed", "success", request.headers.get("x-request-id"), details={"result_count": len(results), "top_k": top_k, "embedding_model": settings.ollama_embedding_model}, project_id=project.id, target_type="knowledge_search")
+    db.commit()
+    return {"project_id": str(project.id), "results": results, "top_k": top_k, "embedding_model": settings.ollama_embedding_model}
 
 @app.get("/api/v1/organizations/{organization_id}/members", tags=["organizations"])
 def list_organization_members(organization_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
