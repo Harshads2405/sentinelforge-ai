@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     max_request_bytes: int = 1_048_576
     security_headers_enabled: bool = True
     ollama_embedding_model: str = "nomic-embed-text"
+    rag_enabled: bool = False
     rag_embedding_dimensions: int = 768
     rag_top_k: int = 8
     rag_chunk_size: int = 1200

@@ -31,7 +31,7 @@ from .execution_service import ValidationExecutionError, allowed_test_profiles, 
 from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
 from .email_service import EmailDeliveryError, send_password_reset_email, send_verification_email
-from .rag_service import EmbeddingProviderError, content_hash, embed_text, split_document
+from .rag_service import EmbeddingProviderError, content_hash, embed_text, search_knowledge_chunks, split_document
 
 try:
     from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -955,6 +955,8 @@ def list_projects(user: User = Depends(current_user), db: Session = Depends(get_
 
 @app.post("/api/v1/projects/{project_id}/knowledge/documents", status_code=201, tags=["knowledge"])
 def ingest_knowledge_document(project_id: str, payload: KnowledgeDocumentCreate, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    if not settings.rag_enabled:
+        raise HTTPException(status_code=503, detail="RAG is not enabled")
     project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER))
     snapshot = None
     if payload.repository_snapshot_id:
@@ -988,17 +990,16 @@ def ingest_knowledge_document(project_id: str, payload: KnowledgeDocumentCreate,
 
 @app.post("/api/v1/projects/{project_id}/knowledge/search", tags=["knowledge"])
 def search_knowledge(project_id: str, payload: KnowledgeSearchRequest, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    if not settings.rag_enabled:
+        raise HTTPException(status_code=503, detail="RAG is not enabled")
     project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
     try:
-        query_embedding = embed_text(_redact_evidence(payload.query), settings)
+        top_k = payload.top_k or settings.rag_top_k
+        results = search_knowledge_chunks(db, project.id, payload.query, top_k, settings)
     except EmbeddingProviderError:
         _audit(db, user.id, project.organization_id, "knowledge.search.failed", "failure", request.headers.get("x-request-id"), details={"reason": "embedding_provider_unavailable"}, project_id=project.id, target_type="knowledge_search")
         db.commit()
         raise HTTPException(status_code=503, detail="Embedding provider unavailable")
-    top_k = payload.top_k or settings.rag_top_k
-    distance = KnowledgeChunk.embedding.cosine_distance(query_embedding).label("distance")
-    rows = db.execute(select(KnowledgeChunk, KnowledgeDocument, distance).join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id).where(KnowledgeChunk.project_id == project.id, KnowledgeChunk.status == "embedded", KnowledgeDocument.status == "embedded", KnowledgeChunk.embedding.is_not(None)).order_by(distance).limit(top_k)).all()
-    results = [{"chunk_id": str(chunk.id), "document_id": str(document.id), "source_type": document.source_type, "source_reference": document.source_reference, "title": document.title, "content": chunk.content, "score": round(max(0.0, 1.0 - float(distance_value)), 6), "ordinal": chunk.ordinal} for chunk, document, distance_value in rows]
     _audit(db, user.id, project.organization_id, "knowledge.search.completed", "success", request.headers.get("x-request-id"), details={"result_count": len(results), "top_k": top_k, "embedding_model": settings.ollama_embedding_model}, project_id=project.id, target_type="knowledge_search")
     db.commit()
     return {"project_id": str(project.id), "results": results, "top_k": top_k, "embedding_model": settings.ollama_embedding_model}
@@ -1399,16 +1400,26 @@ def update_remediation_status(plan_id: str, payload: RemediationStatusChange, us
 def analyze_incident(incident_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER))
     context = build_incident_context(db, incident)
+    rag_status = "disabled"
+    rag_results = []
+    if settings.rag_enabled:
+        rag_query = f"{incident.title} severity {incident.severity} fingerprint {incident.fingerprint}"
+        try:
+            rag_results = search_knowledge_chunks(db, project.id, rag_query, settings.rag_top_k, settings)
+            rag_status = "retrieved"
+        except EmbeddingProviderError:
+            rag_status = "unavailable_fallback"
+    context["retrieved_knowledge"] = rag_results
     input_hash = hashlib.sha256(json.dumps(context, sort_keys=True).encode()).hexdigest()
     snapshot_id = context.get("repository", {}).get("snapshot_id")
-    run = AnalysisRun(project_id=project.id, incident_id=incident.id, repository_snapshot_id=snapshot_id, requested_by_user_id=user.id, provider="ollama", model=settings.ollama_model, status="running", input_hash=input_hash, context_metadata={"evidence_count": len(context.get("evidence", [])), "timeline_count": len(context.get("timeline", [])), "has_repository_snapshot": bool(snapshot_id)}, started_at=datetime.now(timezone.utc))
+    run = AnalysisRun(project_id=project.id, incident_id=incident.id, repository_snapshot_id=snapshot_id, requested_by_user_id=user.id, provider="ollama", model=settings.ollama_model, status="running", input_hash=input_hash, context_metadata={"evidence_count": len(context.get("evidence", [])), "timeline_count": len(context.get("timeline", [])), "knowledge_count": len(rag_results), "rag_status": rag_status, "has_repository_snapshot": bool(snapshot_id)}, started_at=datetime.now(timezone.utc))
     db.add(run)
     db.flush()
     try:
         run.result = generate_incident_analysis(context)
         run.status = "completed"
         run.completed_at = datetime.now(timezone.utc)
-        _audit(db, user.id, project.organization_id, "remediation.analysis.completed", "success", request_id=request.headers.get("x-request-id"), details={"analysis_run_id": str(run.id), "input_hash": input_hash}, project_id=project.id, target_type="analysis_run", target_id=str(run.id))
+        _audit(db, user.id, project.organization_id, "remediation.analysis.completed", "success", request_id=request.headers.get("x-request-id"), details={"analysis_run_id": str(run.id), "input_hash": input_hash, "rag_status": rag_status, "knowledge_count": len(rag_results)}, project_id=project.id, target_type="analysis_run", target_id=str(run.id))
         db.commit()
     except Exception as error:
         run.status = "failed"

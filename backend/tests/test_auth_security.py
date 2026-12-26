@@ -9,6 +9,7 @@ from sqlalchemy import delete, select, text
 
 from app import main
 from app import email_service
+from app import rag_service
 from app import execution_service
 from app import repository_indexer
 from app.config import Settings
@@ -1005,6 +1006,8 @@ def test_day7_oidc_authorization_code_linking_and_state_replay(monkeypatch):
 def test_day9_project_scoped_rag_ingestion_and_search(monkeypatch):
     monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
     monkeypatch.setattr(main, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(rag_service, "embed_text", lambda value, settings: [0.1] * 768)
+    monkeypatch.setattr(main.settings, "rag_enabled", True)
     password = "CorrectHorseBattery12!"
     admin_email = f"day9-rag-admin-{uuid4().hex[:8]}@example.com"
     other_email = f"day9-rag-other-{uuid4().hex[:8]}@example.com"

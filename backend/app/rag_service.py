@@ -4,9 +4,12 @@ import hashlib
 import re
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from .analysis_service import redact
 from .config import Settings, get_settings
+from .models import KnowledgeChunk, KnowledgeDocument
 
 
 class EmbeddingProviderError(RuntimeError):
@@ -60,3 +63,17 @@ def embed_text(value: str, settings: Settings | None = None) -> list[float]:
         return [float(item) for item in embedding]
     except (httpx.HTTPError, ValueError, TypeError) as error:
         raise EmbeddingProviderError(type(error).__name__) from error
+
+
+def search_knowledge_chunks(db: Session, project_id, query: str, top_k: int, settings: Settings | None = None) -> list[dict]:
+    settings = settings or get_settings()
+    query_embedding = embed_text(redact(query), settings)
+    distance = KnowledgeChunk.embedding.cosine_distance(query_embedding).label("distance")
+    rows = db.execute(
+        select(KnowledgeChunk, KnowledgeDocument, distance)
+        .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
+        .where(KnowledgeChunk.project_id == project_id, KnowledgeChunk.status == "embedded", KnowledgeDocument.status == "embedded", KnowledgeChunk.embedding.is_not(None))
+        .order_by(distance)
+        .limit(top_k)
+    ).all()
+    return [{"chunk_id": str(chunk.id), "document_id": str(document.id), "source_type": document.source_type, "source_reference": document.source_reference, "title": document.title, "content": chunk.content, "score": round(max(0.0, 1.0 - float(distance_value)), 6), "ordinal": chunk.ordinal} for chunk, document, distance_value in rows]
