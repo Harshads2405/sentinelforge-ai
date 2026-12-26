@@ -50,6 +50,20 @@ def test_embed_text_retries_transient_ollama_failure(monkeypatch):
     assert calls["count"] == 3
 
 
+def test_embed_text_fails_after_bounded_retries(monkeypatch):
+    settings = Settings(app_env="test", jwt_secret="x" * 48, ollama_embedding_max_attempts=2, ollama_embedding_retry_backoff_seconds=0)
+    calls = {"count": 0}
+
+    def unavailable(*args, **kwargs):
+        calls["count"] += 1
+        raise httpx.ConnectError("ollama unavailable")
+
+    monkeypatch.setattr(rag_service.httpx, "post", unavailable)
+    with pytest.raises(rag_service.EmbeddingProviderError):
+        rag_service.embed_text("fail safely", settings)
+    assert calls["count"] == 2
+
+
 def test_prompt_injection_is_neutralized_and_citations_are_validated(monkeypatch):
     settings = Settings(app_env="test", jwt_secret="x" * 48)
     captured = {}
