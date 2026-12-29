@@ -11,8 +11,11 @@ jobs:
     env:
       JWT_SECRET: ci-only-secret-that-is-longer-than-32-characters
       DATABASE_URL: postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge
+      VALKEY_URL: redis://localhost:6379/0
+      RATE_LIMIT_REDIS_URL: redis://localhost:6379/0
       APP_ENV: test
       SENTINELFORGE_REQUIRE_POSTGRES_TESTS: "1"
+      SENTINELFORGE_REQUIRE_VALKEY_TESTS: "1"
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -24,6 +27,15 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U sentinelforge -d sentinelforge"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -65,6 +77,8 @@ jobs:
       DATABASE_URL: postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge
       PG_DATABASE_URL: postgresql://sentinelforge:sentinelforge@localhost:5432/sentinelforge
       PG_RESTORE_DATABASE_URL: postgresql://sentinelforge:sentinelforge@localhost:5432/sentinelforge_restore
+      VALKEY_URL: redis://localhost:6379/0
+      RATE_LIMIT_REDIS_URL: redis://localhost:6379/0
       APP_ENV: test
     services:
       postgres:
@@ -77,6 +91,15 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U sentinelforge -d sentinelforge"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      valkey:
+        image: valkey/valkey:8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5

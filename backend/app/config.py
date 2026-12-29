@@ -7,6 +7,10 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     database_url: str = "postgresql+psycopg://sentinelforge:sentinelforge@localhost:5432/sentinelforge"
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_timeout_seconds: int = 30
+    db_pool_recycle_seconds: int = 1800
     valkey_url: str = "redis://localhost:6379/0"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:7b"
@@ -54,8 +58,21 @@ class Settings(BaseSettings):
     otel_service_name: str = "sentinelforge-api"
     otel_exporter_otlp_endpoint: str | None = None
     evidence_retention_days: int = 90
+    audit_retention_days: int = 180
     repository_secret_provider: str = "external"
+    aws_secrets_manager_region: str | None = None
     execution_max_timeout_seconds: int = 300
+    execution_backend: str = "host"
+    execution_container_runtime: str = "podman"
+    execution_container_python_image: str = "python:3.11-slim"
+    execution_container_node_image: str = "node:22-bookworm-slim"
+    execution_container_memory_limit: str = "1g"
+    execution_container_cpu_limit: str = "1.0"
+    execution_container_pids_limit: int = 128
+    execution_container_tmpfs_size: str = "256m"
+    rag_async_ingestion: bool = False
+    rag_job_max_attempts: int = 5
+    rag_job_retry_backoff_seconds: int = 30
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")
@@ -77,6 +94,16 @@ class Settings(BaseSettings):
                 raise ValueError("EMAIL_ACTION_BASE_URL must use HTTPS in production")
         if self.max_request_bytes < 1024 or self.max_request_bytes > 10_485_760:
             raise ValueError("MAX_REQUEST_BYTES must be between 1024 and 10485760")
+        if self.db_pool_size < 1 or self.db_pool_size > 200:
+            raise ValueError("DB_POOL_SIZE must be between 1 and 200")
+        if self.db_max_overflow < 0 or self.db_max_overflow > 500:
+            raise ValueError("DB_MAX_OVERFLOW must be between 0 and 500")
+        if self.db_pool_timeout_seconds < 1 or self.db_pool_timeout_seconds > 300:
+            raise ValueError("DB_POOL_TIMEOUT_SECONDS must be between 1 and 300")
+        if self.db_pool_recycle_seconds < 60 or self.db_pool_recycle_seconds > 86400:
+            raise ValueError("DB_POOL_RECYCLE_SECONDS must be between 60 and 86400")
+        if self.audit_retention_days < 1 or self.audit_retention_days > 3650:
+            raise ValueError("AUDIT_RETENTION_DAYS must be between 1 and 3650")
         if self.rag_embedding_dimensions != 768:
             raise ValueError("RAG_EMBEDDING_DIMENSIONS must be 768 for the configured pgvector schema")
         if self.ollama_embedding_max_attempts < 1 or self.ollama_embedding_max_attempts > 5:
@@ -85,10 +112,22 @@ class Settings(BaseSettings):
             raise ValueError("OLLAMA_EMBEDDING_TIMEOUT_SECONDS must be between 1 and 120")
         if self.ollama_embedding_retry_backoff_seconds < 0 or self.ollama_embedding_retry_backoff_seconds > 10:
             raise ValueError("OLLAMA_EMBEDDING_RETRY_BACKOFF_SECONDS must be between 0 and 10")
+        if self.execution_backend not in {"host", "container"}:
+            raise ValueError("EXECUTION_BACKEND must be host or container")
+        if self.execution_container_pids_limit < 16 or self.execution_container_pids_limit > 4096:
+            raise ValueError("EXECUTION_CONTAINER_PIDS_LIMIT must be between 16 and 4096")
+        if self.app_env.strip().lower() == "production" and self.execution_backend != "container":
+            raise ValueError("Production execution requires EXECUTION_BACKEND=container")
+        if self.app_env.strip().lower() == "production" and self.rag_enabled and not self.rag_async_ingestion:
+            raise ValueError("Production RAG requires RAG_ASYNC_INGESTION=true")
         if self.rag_top_k < 1 or self.rag_top_k > 50:
             raise ValueError("RAG_TOP_K must be between 1 and 50")
         if self.rag_chunk_overlap < 0 or self.rag_chunk_overlap >= self.rag_chunk_size:
             raise ValueError("RAG_CHUNK_OVERLAP must be less than RAG_CHUNK_SIZE")
+        if self.rag_job_max_attempts < 1 or self.rag_job_max_attempts > 20:
+            raise ValueError("RAG_JOB_MAX_ATTEMPTS must be between 1 and 20")
+        if self.rag_job_retry_backoff_seconds < 1 or self.rag_job_retry_backoff_seconds > 3600:
+            raise ValueError("RAG_JOB_RETRY_BACKOFF_SECONDS must be between 1 and 3600")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

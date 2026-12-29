@@ -37,3 +37,30 @@ Invoke-RestMethod http://localhost:8000/openapi.json
 ```
 
 The deployment is not accepted if readiness is degraded, migrations are not at head, or the metrics endpoint is unavailable.
+
+## Durable workers
+
+When `RAG_ASYNC_INGESTION=true`, run one or more workers against the same
+PostgreSQL database:
+
+```powershell
+python .\backend\scripts\process_knowledge_jobs.py --limit 50
+```
+
+Schedule the worker with the deployment scheduler and monitor queued, retrying,
+and terminally failed jobs. It uses PostgreSQL row locks so multiple workers
+can run without claiming the same job.
+
+Run evidence retention as a separate scheduled operation:
+
+```powershell
+python .\backend\scripts\enforce_retention.py --batch-size 1000
+```
+
+Run audit retention separately. The application exposes no audit update/delete
+API; this bounded maintenance task is the only supported deletion path for
+records older than `AUDIT_RETENTION_DAYS`.
+
+```powershell
+python .\backend\scripts\enforce_audit_retention.py --limit 5000
+```

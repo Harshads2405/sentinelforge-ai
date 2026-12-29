@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -13,6 +14,8 @@ SECRET_NAMES = {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519",
 SECRET_PARTS = ("secret", "credential", "password", "token", "private_key")
 MAX_FILES = 20000
 MAX_FILE_BYTES = 1_000_000
+MAX_INDEX_CONTENT_BYTES = 256_000
+MAX_TOTAL_INDEX_BYTES = 50_000_000
 
 
 class RepositorySyncError(RuntimeError):
@@ -49,6 +52,23 @@ def _language(path: Path) -> str | None:
     return {".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript", ".jsx": "javascript", ".go": "go", ".rs": "rust", ".java": "java", ".cs": "csharp"}.get(path.suffix.lower())
 
 
+def _dependencies(text: str, language: str | None) -> list[str]:
+    if language == "python":
+        patterns = [r"^\s*(?:from|import)\s+([A-Za-z0-9_.]+)"]
+    elif language in {"typescript", "javascript"}:
+        patterns = [r"(?:from|require\()\s*['\"]([^'\"]+)['\"]"]
+    elif language == "go":
+        patterns = [r"\"([^\"]+)\""]
+    else:
+        patterns = []
+    found: list[str] = []
+    for pattern in patterns:
+        for dependency in re.findall(pattern, text, re.MULTILINE):
+            if dependency not in found:
+                found.append(dependency)
+    return found[:100]
+
+
 def sync_repository(url: str, branch: str = "main", token: str | None = None) -> dict:
     _validate_url(url)
     with tempfile.TemporaryDirectory(prefix="sentinelforge-index-") as workspace:
@@ -60,6 +80,8 @@ def sync_repository(url: str, branch: str = "main", token: str | None = None) ->
         frameworks: set[str] = set()
         services: set[str] = set()
         excluded = 0
+        total_index_bytes = 0
+        indexed_files: list[dict] = []
         for path in root.rglob("*"):
             if not path.is_file() or ".git" in path.parts:
                 continue
@@ -82,8 +104,21 @@ def sync_repository(url: str, branch: str = "main", token: str | None = None) ->
             if size <= MAX_FILE_BYTES and language:
                 try:
                     text = path.read_text(encoding="utf-8", errors="ignore")
-                    item["symbols"] = re.findall(r"^(?:class|def|function|export class|export function)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:50]
+                    symbols = re.findall(r"^(?:class|def|function|export class|export function)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:50]
+                    item["symbols"] = symbols
+                    if total_index_bytes < MAX_TOTAL_INDEX_BYTES:
+                        content = text[:MAX_INDEX_CONTENT_BYTES]
+                        total_index_bytes += len(content.encode("utf-8"))
+                        indexed_files.append({
+                            "path": relative,
+                            "language": language,
+                            "size_bytes": size,
+                            "content": content,
+                            "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                            "symbols": symbols,
+                            "dependencies": _dependencies(text, language),
+                        })
                 except OSError:
                     pass
             files.append(item)
-        return {"commit_sha": commit_sha, "metadata": {"files": files, "file_count": len(files), "excluded_count": excluded, "languages": languages, "frameworks": sorted(frameworks), "services": sorted(services), "workspace_destroyed": True}}
+        return {"commit_sha": commit_sha, "files": indexed_files, "metadata": {"files": files, "file_count": len(files), "indexed_file_count": len(indexed_files), "indexed_content_bytes": total_index_bytes, "excluded_count": excluded, "languages": languages, "frameworks": sorted(frameworks), "services": sorted(services), "workspace_destroyed": True}}

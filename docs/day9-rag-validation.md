@@ -10,6 +10,12 @@ unavailable; `knowledge.auto_ingestion_failed` records the failure and the
 source record is preserved. Repeated identical sources are deduplicated by
 project, source, and content hash.
 
+For production, set `RAG_ASYNC_INGESTION=true`. Source operations then write a
+redacted durable PostgreSQL job before returning, and
+`backend/scripts/process_knowledge_jobs.py` performs bounded, retryable
+embedding work. This keeps evidence, notes, and repository sync independent of
+Ollama availability.
+
 ## Prompt-injection and citation controls
 
 Retrieved material is sent to the generation model as explicitly untrusted
@@ -35,8 +41,7 @@ Run from `backend` after migrations and `RAG_ENABLED=true`:
 ```powershell
 python scripts/benchmark_rag.py `
   --project-id <project-uuid> `
-  --query "database pool exhaustion" `
-  --expected-term "pool" `
+  --dataset .\fixtures\rag_eval.jsonl `
   --iterations 10 `
   --max-p95-ms 1500 `
   --min-relevance 0.80

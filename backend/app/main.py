@@ -9,6 +9,7 @@ import re
 import os
 import struct
 import time
+from pathlib import Path
 from urllib.parse import quote, urlencode
 from uuid import uuid4
 import httpx
@@ -20,13 +21,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .config import get_settings
 from .db import get_db
-from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, ExternalIdentity, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, KnowledgeChunk, KnowledgeDocument, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
-from .analysis_service import build_incident_context, generate_incident_analysis
+from .models import AccountToken, AnalysisRun, ApiKey, AuditEvent, EvaluationResult, EvidenceItem, ExternalIdentity, Incident, IncidentEvent, InvestigationAssignment, InvestigationNote, KnowledgeChunk, KnowledgeDocument, KnowledgeIngestionJob, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryCheck, RecoveryRun, RefreshToken, RemediationExecution, RemediationPlan, RemediationProposal, ReplayRun, Repository, RepositoryFile, RepositorySnapshot, Role, Service, TelemetryEvent, TimelineEntry, User
+from .analysis_service import build_incident_context, generate_incident_analysis, redact
 from .execution_service import ValidationExecutionError, allowed_test_profiles, run_validation
 from .recovery_service import build_replay_snapshot, verify_validation_execution
 from .repository_indexer import RepositorySyncError, sync_repository
@@ -131,9 +132,6 @@ if FastAPIInstrumentor:
         trace.set_tracer_provider(provider)
     FastAPIInstrumentor.instrument_app(app)
 
-users: dict[str, dict] = {}
-tokens: dict[str, str] = {}
-projects: dict[str, list[dict]] = {}
 ROLE_PERMISSIONS = {
     Role.ADMIN: {"project:create", "project:view", "member:manage", "telemetry:ingest", "incident:update", "audit:view"},
     Role.DEVELOPER: {"project:view", "telemetry:ingest", "incident:update"},
@@ -236,6 +234,10 @@ class KnowledgeSearchRequest(BaseModel):
     query: str = Field(min_length=2, max_length=10000)
     top_k: int | None = Field(default=None, ge=1, le=50)
 
+class RepositoryCodeSearchRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=500)
+    limit: int = Field(default=20, ge=1, le=100)
+
 class RemediationPlanCreate(BaseModel):
     title: str = Field(min_length=3, max_length=255)
     summary: str = Field(min_length=3, max_length=20000)
@@ -314,6 +316,35 @@ def _auto_ingest_knowledge(
     fail or rolls back the source record itself.
     """
     if not settings.rag_enabled:
+        return None
+    if settings.rag_async_ingestion:
+        job = KnowledgeIngestionJob(
+            project_id=project.id,
+            repository_snapshot_id=repository_snapshot_id,
+            created_by_user_id=user.id,
+            source_type=source_type,
+            source_reference=source_reference,
+            title=title,
+            content=redact(content).strip(),
+            document_metadata=_redact_evidence(metadata or {}),
+            status="queued",
+            attempts=0,
+            next_attempt_at=datetime.now(timezone.utc),
+        )
+        db.add(job)
+        db.flush()
+        _audit(
+            db,
+            user.id,
+            project.organization_id,
+            "knowledge.ingestion.queued",
+            "success",
+            request_id=request_id,
+            details={"job_id": str(job.id), "source_type": source_type, "source_reference": source_reference[:512]},
+            project_id=project.id,
+            target_type="knowledge_ingestion_job",
+            target_id=str(job.id),
+        )
         return None
     try:
         document, chunk_count, deduplicated = ingest_knowledge_source(
@@ -517,7 +548,8 @@ def _resolve_repository_secret(secret_ref: str | None) -> str | None:
     if settings.repository_secret_provider == "aws_secrets_manager":
         try:
             import boto3
-            value = boto3.client("secretsmanager").get_secret_value(SecretId=secret_ref).get("SecretString")
+            client = boto3.client("secretsmanager", region_name=settings.aws_secrets_manager_region)
+            value = client.get_secret_value(SecretId=secret_ref, VersionStage="AWSCURRENT").get("SecretString")
             return extract_token(value)
         except Exception as error:
             raise HTTPException(status_code=503, detail=f"Repository secret provider unavailable: {type(error).__name__}")
@@ -631,8 +663,18 @@ def readiness() -> dict:
         dependency_status["valkey"] = {"status": "ok"}
     except redis.RedisError as error:
         dependency_status["valkey"] = {"status": "unavailable", "error": type(error).__name__}
-    ready = dependency_status["database"]["status"] == "ok"
-    return {"status": "ok" if ready else "degraded", "service": "sentinelforge-api", "ready": ready, "dependencies": {**dependency_status, "ollama": {"status": "optional"}}, "timestamp": datetime.now(timezone.utc)}
+    if settings.rag_enabled:
+        try:
+            response = httpx.get(f"{settings.ollama_base_url.rstrip('/')}/api/tags", timeout=0.5)
+            response.raise_for_status()
+            dependency_status["ollama"] = {"status": "ok"}
+        except (httpx.HTTPError, OSError) as error:
+            dependency_status["ollama"] = {"status": "unavailable", "error": type(error).__name__}
+    else:
+        dependency_status["ollama"] = {"status": "optional"}
+    production = settings.app_env.strip().lower() == "production"
+    ready = dependency_status["database"]["status"] == "ok" and (not production or dependency_status["valkey"]["status"] == "ok") and (not settings.rag_enabled or dependency_status["ollama"]["status"] == "ok")
+    return {"status": "ok" if ready else "degraded", "service": "sentinelforge-api", "ready": ready, "dependencies": dependency_status, "timestamp": datetime.now(timezone.utc)}
 
 @app.get("/metrics", tags=["system"])
 def metrics() -> Response:
@@ -1128,10 +1170,12 @@ def add_project_member(project_id: str, payload: MemberAdd, user: User = Depends
     return {"project_id": str(project.id), "user_id": str(member.id), "role": payload.role.value}
 
 @app.get("/api/v1/projects/{project_id}/audit", tags=["projects"])
-def project_audit(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def project_audit(project_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     project, _ = _project_access(db, user, project_id, {Role.ADMIN, Role.REVIEWER})
-    events = db.scalars(select(AuditEvent).where(AuditEvent.project_id == project.id).order_by(AuditEvent.created_at.desc())).all()
-    return {"events": [{"id": str(event.id), "action": event.action, "outcome": event.outcome, "actor_user_id": str(event.actor_user_id) if event.actor_user_id else None, "created_at": event.created_at} for event in events]}
+    base_query = select(AuditEvent).where(AuditEvent.project_id == project.id)
+    total = db.scalar(select(func.count()).select_from(base_query.subquery())) or 0
+    events = db.scalars(base_query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).offset(offset).limit(limit)).all()
+    return {"events": [{"id": str(event.id), "action": event.action, "outcome": event.outcome, "actor_user_id": str(event.actor_user_id) if event.actor_user_id else None, "target_type": event.target_type, "target_id": event.target_id, "request_id": event.request_id, "created_at": event.created_at} for event in events], "total": int(total), "limit": limit, "offset": offset}
 
 @app.post("/api/v1/projects/{project_id}/api-keys", status_code=201, tags=["telemetry"])
 def create_api_key(project_id: str, payload: ApiKeyCreate, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
@@ -1249,10 +1293,12 @@ def create_incident(project_id: str, payload: IncidentCreate, user: User = Depen
     return {"id": str(incident.id), "project_id": str(project.id), "status": incident.status, "severity": incident.severity, "title": incident.title, "deduplicated": deduplicated}
 
 @app.get("/api/v1/projects/{project_id}/incidents", tags=["incidents"])
-def list_incidents(project_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+def list_incidents(project_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     project, _ = _project_access(db, user, project_id, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
-    incidents = db.scalars(select(Incident).where(Incident.project_id == project.id).order_by(Incident.created_at.desc())).all()
-    return {"incidents": [{"id": str(i.id), "title": i.title, "severity": i.severity, "status": i.status, "fingerprint": i.fingerprint} for i in incidents]}
+    base_query = select(Incident).where(Incident.project_id == project.id)
+    total = db.scalar(select(func.count()).select_from(base_query.subquery())) or 0
+    incidents = db.scalars(base_query.order_by(Incident.created_at.desc(), Incident.id.desc()).offset(offset).limit(limit)).all()
+    return {"incidents": [{"id": str(i.id), "title": i.title, "severity": i.severity, "status": i.status, "fingerprint": i.fingerprint} for i in incidents], "total": int(total), "limit": limit, "offset": offset}
 
 @app.get("/api/v1/incidents/{incident_id}", tags=["incidents"])
 def get_incident(incident_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
@@ -1279,16 +1325,57 @@ def update_incident_status(incident_id: str, payload: IncidentStatusChange, user
 @app.get("/api/v1/incidents/{incident_id}/timeline", tags=["investigation"])
 def incident_timeline(incident_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
-    entries = db.scalars(select(TimelineEntry).where(TimelineEntry.incident_id == incident.id).order_by(TimelineEntry.occurred_at.asc(), TimelineEntry.created_at.asc())).all()
-    result = [{"id": str(item.id), "event_type": item.event_type, "source": item.source, "source_id": item.source_id, "summary": item.summary, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at} for item in entries]
-    for item in db.scalars(select(IncidentEvent).where(IncidentEvent.incident_id == incident.id)).all():
-        result.append({"id": str(item.id), "event_type": item.event_type, "source": "incident_event", "source_id": str(item.id), "summary": item.details or {}, "correlation_id": None, "occurred_at": item.created_at, "created_at": item.created_at})
-    for item in db.scalars(select(TelemetryEvent).where(TelemetryEvent.project_id == project.id, TelemetryEvent.deduplication_key == incident.fingerprint)).all():
-        result.append({"id": str(item.id), "event_type": item.event_type, "source": "telemetry", "source_id": str(item.id), "summary": {"severity": item.severity, "payload": _redact_evidence(item.payload)}, "correlation_id": item.correlation_id, "occurred_at": item.occurred_at, "created_at": item.created_at})
-    for item in db.scalars(select(AuditEvent).where(AuditEvent.project_id == project.id, AuditEvent.target_id == str(incident.id))).all():
-        result.append({"id": str(item.id), "event_type": item.action, "source": "audit", "source_id": str(item.id), "summary": item.details or {}, "correlation_id": None, "occurred_at": item.created_at, "created_at": item.created_at})
-    result.sort(key=lambda item: (item["occurred_at"], item["created_at"], item["id"]))
-    return {"entries": result[offset:offset + limit], "limit": limit, "offset": offset, "total": len(result)}
+    # Keep the four timeline sources in one database-level ordered relation.
+    # This avoids loading an unbounded incident history into API memory before
+    # applying offset/limit and preserves audit events in the same ordering.
+    timeline_cte = """
+        SELECT id::text AS id, event_type, source, source_id, summary,
+               correlation_id, occurred_at, created_at
+        FROM incident_timeline_entries
+        WHERE incident_id = CAST(:incident_id AS uuid)
+        UNION ALL
+        SELECT id::text, event_type, 'incident_event', id::text,
+               COALESCE(details, '{}'::json), NULL, created_at, created_at
+        FROM incident_events
+        WHERE incident_id = CAST(:incident_id AS uuid)
+        UNION ALL
+        SELECT id::text, event_type, 'telemetry', id::text,
+               json_build_object('severity', severity, 'payload', payload),
+               correlation_id, occurred_at, created_at
+        FROM telemetry_events
+        WHERE project_id = CAST(:project_id AS uuid)
+          AND deduplication_key = :fingerprint
+        UNION ALL
+        SELECT id::text, action, 'audit', target_id,
+               COALESCE(details, '{}'::json), NULL, created_at, created_at
+        FROM audit_events
+        WHERE project_id = CAST(:project_id AS uuid)
+          AND target_id = :incident_id
+    """
+    params = {"incident_id": str(incident.id), "project_id": str(project.id), "fingerprint": incident.fingerprint}
+    total = db.execute(text(f"SELECT COUNT(*) FROM ({timeline_cte}) AS timeline"), params).scalar_one()  # nosec B608 - static SQL shape; values are bound parameters
+    rows = db.execute(
+        text(  # nosec B608 - static SQL shape; values are bound parameters
+            f"SELECT id, event_type, source, source_id, summary, correlation_id, occurred_at, created_at "  # nosec B608
+            f"FROM ({timeline_cte}) AS timeline "
+            "ORDER BY occurred_at ASC, created_at ASC, id ASC OFFSET :offset LIMIT :limit"
+        ),
+        {**params, "offset": offset, "limit": limit},
+    ).mappings().all()
+    result = [
+        {
+            "id": row["id"],
+            "event_type": row["event_type"],
+            "source": row["source"],
+            "source_id": row["source_id"],
+            "summary": _redact_evidence(row["summary"] or {}),
+            "correlation_id": row["correlation_id"],
+            "occurred_at": row["occurred_at"],
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+    return {"entries": result, "limit": limit, "offset": offset, "total": int(total)}
 
 @app.get("/api/v1/incidents/{incident_id}/evidence", tags=["investigation"])
 def incident_evidence(incident_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
@@ -1390,6 +1477,54 @@ def list_repositories(project_id: str, user: User = Depends(current_user), db: S
     repositories = db.scalars(select(Repository).where(Repository.project_id == project.id).order_by(Repository.created_at.desc())).all()
     return {"repositories": [{"id": str(item.id), "url": item.url, "provider": item.provider, "default_branch": item.default_branch, "status": item.status, "last_commit_sha": item.last_commit_sha, "last_synced_at": item.last_synced_at} for item in repositories]}
 
+@app.get("/api/v1/repositories/{repository_id}/files", tags=["repositories"])
+def list_repository_files(repository_id: str, path_prefix: str | None = None, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0), user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    repository = db.get(Repository, repository_id)
+    if not repository:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    snapshot = db.scalar(select(RepositorySnapshot).where(RepositorySnapshot.repository_id == repository.id, RepositorySnapshot.status == "completed").order_by(RepositorySnapshot.created_at.desc()))
+    if not snapshot:
+        return {"repository_id": str(repository.id), "snapshot_id": None, "files": [], "total": 0, "limit": limit, "offset": offset}
+    query = select(RepositoryFile).where(RepositoryFile.project_id == project.id, RepositoryFile.snapshot_id == snapshot.id)
+    if path_prefix:
+        query = query.where(RepositoryFile.path.startswith(path_prefix.strip().replace("\\", "/")))
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    files = db.scalars(query.order_by(RepositoryFile.path.asc()).offset(offset).limit(limit)).all()
+    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "files": [{"path": item.path, "language": item.language, "size_bytes": item.size_bytes, "content_hash": item.content_hash, "symbols": item.symbols, "dependencies": item.dependencies} for item in files], "total": int(total), "limit": limit, "offset": offset}
+
+@app.post("/api/v1/repositories/{repository_id}/code-search", tags=["repositories"])
+def search_repository_code(repository_id: str, payload: RepositoryCodeSearchRequest, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    repository = db.get(Repository, repository_id)
+    if not repository:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    snapshot = db.scalar(select(RepositorySnapshot).where(RepositorySnapshot.repository_id == repository.id, RepositorySnapshot.status == "completed").order_by(RepositorySnapshot.created_at.desc()))
+    if not snapshot:
+        return {"repository_id": str(repository.id), "snapshot_id": None, "query": payload.query, "results": []}
+    needle = payload.query.strip()
+    query = select(RepositoryFile).where(
+        RepositoryFile.project_id == project.id,
+        RepositoryFile.snapshot_id == snapshot.id,
+        or_(RepositoryFile.path.ilike(f"%{needle}%"), RepositoryFile.content.ilike(f"%{needle}%")),
+    )
+    files = db.scalars(query.order_by(RepositoryFile.path.asc()).limit(payload.limit)).all()
+    results = []
+    for item in files:
+        path_match = needle.lower() in item.path.lower()
+        results.append({"path": item.path, "language": item.language, "content_hash": item.content_hash, "symbols": item.symbols, "dependencies": item.dependencies, "confidence": 0.95 if path_match else 0.7})
+    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id), "query": needle, "results": results}
+
+@app.get("/api/v1/repositories/{repository_id}/dependency-graph", tags=["repositories"])
+def repository_dependency_graph(repository_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    repository = db.get(Repository, repository_id)
+    if not repository:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    project, _ = _project_access(db, user, str(repository.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
+    snapshot = db.scalar(select(RepositorySnapshot).where(RepositorySnapshot.repository_id == repository.id, RepositorySnapshot.status == "completed").order_by(RepositorySnapshot.created_at.desc()))
+    files = db.scalars(select(RepositoryFile).where(RepositoryFile.project_id == project.id, RepositoryFile.snapshot_id == snapshot.id).order_by(RepositoryFile.path.asc())).all() if snapshot else []
+    return {"repository_id": str(repository.id), "snapshot_id": str(snapshot.id) if snapshot else None, "nodes": [{"path": item.path, "language": item.language} for item in files], "edges": [{"source": item.path, "dependency": dependency} for item in files for dependency in item.dependencies]}
+
 @app.post("/api/v1/repositories/{repository_id}/sync", status_code=202, tags=["repositories"])
 def request_repository_sync(repository_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     repository = db.get(Repository, repository_id)
@@ -1407,6 +1542,22 @@ def request_repository_sync(repository_id: str, request: Request, user: User = D
         snapshot = RepositorySnapshot(repository_id=repository.id, project_id=project.id, commit_sha="unknown", status="failed", snapshot_metadata={"source": "controlled_sync"}, error_message=str(error)[:1000])
         repository.status = "sync_failed"
     db.add(snapshot); db.flush()
+    if snapshot.status == "completed":
+        for file_record in indexed.get("files", []):
+            db.add(
+                RepositoryFile(
+                    snapshot_id=snapshot.id,
+                    project_id=project.id,
+                    path=file_record["path"],
+                    language=file_record.get("language"),
+                    size_bytes=int(file_record.get("size_bytes", 0)),
+                    content_hash=file_record["content_hash"],
+                    content=file_record.get("content"),
+                    symbols=file_record.get("symbols", []),
+                    dependencies=file_record.get("dependencies", []),
+                )
+            )
+        db.flush()
     if snapshot.status == "completed":
         _auto_ingest_knowledge(
             db,
@@ -1432,9 +1583,23 @@ def incident_repository_context(incident_id: str, user: User = Depends(current_u
     evidence_sources = [evidence.source_reference.lower() for evidence in db.scalars(select(EvidenceItem).where(EvidenceItem.incident_id == incident.id)).all()]
     title_tokens = {token for token in re.findall(r"[a-z0-9_./-]+", incident.title.lower()) if len(token) > 3}
     candidates_by_path = {}
+    indexed_files = db.scalars(
+        select(RepositoryFile)
+        .where(RepositoryFile.project_id == project.id, RepositoryFile.snapshot_id.in_([item.id for item in snapshots]))
+    ).all() if snapshots else []
+    files_by_snapshot = {}
+    for file_record in indexed_files:
+        files_by_snapshot.setdefault(str(file_record.snapshot_id), []).append(file_record)
     for item in snapshots:
         services = {str(service).lower() for service in item.snapshot_metadata.get("services", [])}
-        for file in item.snapshot_metadata.get("files", []):
+        records = files_by_snapshot.get(str(item.id))
+        # Fall back to the original metadata index for snapshots created before
+        # the repository_files migration or for lightweight test fixtures.
+        if records:
+            files = [{"path": record.path} for record in records]
+        else:
+            files = item.snapshot_metadata.get("files", [])
+        for file in files:
             path = str(file.get("path", ""))
             lowered_path = path.lower()
             score = 0.0
@@ -1792,7 +1957,20 @@ def finalize_incident_recovery(incident_id: str, payload: RecoveryFinalizeReques
 
 @app.get("/api/v1/system/info", tags=["system"])
 def system_info() -> dict:
-    return {"environment": settings.app_env, "api_version": app.version, "model": settings.ollama_model, "dependencies": {"database": "configured", "valkey": "configured", "ollama": "optional"}, "security": {"in_memory_auth": False, "in_memory_projects": True, "production_ready": False}}
+    return {
+        "environment": settings.app_env,
+        "api_version": app.version,
+        "model": settings.ollama_model,
+        "dependencies": {"database": "configured", "valkey": "configured", "ollama": "optional"},
+        "security": {
+            "in_memory_auth": False,
+            "in_memory_projects": False,
+            "production_ready": False,
+            "production_readiness": "requires_staging_and_external_dependency_validation",
+        },
+        "execution": {"backend": settings.execution_backend, "production_requires_container": True},
+        "rag": {"enabled": settings.rag_enabled, "async_ingestion": settings.rag_async_ingestion},
+    }
 
 @app.get("/api/v1/model/status", tags=["system"])
 async def model_status() -> dict:

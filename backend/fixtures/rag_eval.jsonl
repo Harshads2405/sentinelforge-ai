@@ -1,0 +1,3 @@
+{"query":"database pool exhaustion","expected_terms":["pool","database"]}
+{"query":"refresh token reuse","expected_terms":["refresh","token"]}
+{"query":"repository secret exclusion","expected_terms":["secret","credential"]}

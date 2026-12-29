@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import get_settings
 from app.db import SessionLocal
@@ -32,8 +36,9 @@ def percentile(values: list[float], percentile_value: float) -> float:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-id", required=True)
-    parser.add_argument("--query", action="append", required=True)
+    parser.add_argument("--query", action="append", default=[])
     parser.add_argument("--expected-term", action="append", default=[])
+    parser.add_argument("--dataset", type=Path, help="JSONL file with {query, expected_terms} records")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--max-p95-ms", type=float, default=1500)
@@ -46,12 +51,26 @@ def main() -> int:
     if args.iterations < 1:
         raise SystemExit("--iterations must be positive")
     settings = get_settings()
+    queries: list[tuple[str, list[str]]] = [(query, args.expected_term) for query in args.query]
+    if args.dataset:
+        queries = []
+        for line in args.dataset.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            query = record.get("query")
+            terms = record.get("expected_terms", [])
+            if not isinstance(query, str) or not isinstance(terms, list):
+                raise SystemExit("Each benchmark dataset record needs a string query and expected_terms list")
+            queries.append((query, [str(term) for term in terms]))
+    if not queries:
+        raise SystemExit("Provide --query or --dataset")
     latencies: list[float] = []
     relevance_hits = 0
     total_queries = 0
     samples: list[dict] = []
     with SessionLocal() as db:
-        for query in args.query:
+        for query, expected_terms in queries:
             for _ in range(args.iterations):
                 started = time.perf_counter()
                 try:
@@ -61,18 +80,18 @@ def main() -> int:
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 latencies.append(elapsed_ms)
                 total_queries += 1
-                matched = any(any(term.lower() in result.get("content", "").lower() for term in args.expected_term) for result in results)
+                matched = any(any(term.lower() in result.get("content", "").lower() for term in expected_terms) for result in results)
                 relevance_hits += int(matched)
                 samples.append({"query": query, "latency_ms": round(elapsed_ms, 2), "result_count": len(results), "relevance_hit": matched})
     p95 = percentile(latencies, 95)
     relevance = relevance_hits / total_queries if total_queries else 0.0
     report = {
         "project_id": args.project_id,
-        "queries": len(args.query),
+        "queries": len(queries),
         "iterations": args.iterations,
         "samples": total_queries,
         "latency_ms": {"p50": round(percentile(latencies, 50), 2), "p95": round(p95, 2), "max": round(max(latencies), 2)},
-        "relevance": {"hit_rate": round(relevance, 4), "expected_terms": args.expected_term},
+        "relevance": {"hit_rate": round(relevance, 4), "expected_terms": args.expected_term, "dataset": str(args.dataset) if args.dataset else None},
         "thresholds": {"max_p95_ms": args.max_p95_ms, "min_relevance": args.min_relevance},
         "passed": p95 <= args.max_p95_ms and relevance >= args.min_relevance,
     }

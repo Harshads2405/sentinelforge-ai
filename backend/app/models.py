@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, UniqueConstraint, JSON
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
@@ -143,7 +143,10 @@ class ExternalIdentity(Timestamped, Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
-    __table_args__ = (Index("ix_audit_project_created", "project_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_audit_project_created", "project_id", "created_at"),
+        Index("ix_audit_project_target_created", "project_id", "target_id", "created_at"),
+    )
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     organization_id: Mapped[UUID] = mapped_column(ForeignKey("organizations.id", ondelete="RESTRICT"), nullable=False)
     project_id: Mapped[UUID | None] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"))
@@ -303,6 +306,27 @@ class RepositorySnapshot(Timestamped, Base):
     error_message: Mapped[str | None] = mapped_column(Text)
 
 
+class RepositoryFile(Timestamped, Base):
+    """Persisted, secret-filtered source index for one repository snapshot."""
+
+    __tablename__ = "repository_files"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "path", name="uq_repository_file_snapshot_path"),
+        Index("ix_repository_files_project_path", "project_id", "path"),
+        Index("ix_repository_files_snapshot_language", "snapshot_id", "language"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    snapshot_id: Mapped[UUID] = mapped_column(ForeignKey("repository_snapshots.id", ondelete="CASCADE"), nullable=False)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    path: Mapped[str] = mapped_column(String(2048), nullable=False)
+    language: Mapped[str | None] = mapped_column(String(40))
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    content: Mapped[str | None] = mapped_column(Text)
+    symbols: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    dependencies: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+
 class KnowledgeDocument(Timestamped, Base):
     __tablename__ = "knowledge_documents"
     __table_args__ = (UniqueConstraint("project_id", "source_type", "source_reference", "content_hash", name="uq_knowledge_document_source_hash"), Index("ix_knowledge_documents_project_created", "project_id", "created_at"), Index("ix_knowledge_documents_project_status", "project_id", "status"))
@@ -331,6 +355,31 @@ class KnowledgeChunk(Timestamped, Base):
     embedding: Mapped[list | None] = mapped_column(Vector(768))
     embedding_model: Mapped[str | None] = mapped_column(String(120))
     status: Mapped[str] = mapped_column(String(30), default="pending", nullable=False)
+
+
+class KnowledgeIngestionJob(Timestamped, Base):
+    """Durable outbox entry for asynchronous embedding/indexing."""
+
+    __tablename__ = "knowledge_ingestion_jobs"
+    __table_args__ = (
+        Index("ix_knowledge_jobs_status_next_attempt", "status", "next_attempt_at"),
+        Index("ix_knowledge_jobs_project_created", "project_id", "created_at"),
+    )
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    repository_snapshot_id: Mapped[UUID | None] = mapped_column(ForeignKey("repository_snapshots.id", ondelete="SET NULL"))
+    created_by_user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    source_type: Mapped[str] = mapped_column(String(60), nullable=False)
+    source_reference: Mapped[str] = mapped_column(String(512), nullable=False)
+    title: Mapped[str | None] = mapped_column(String(255))
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    document_metadata: Mapped[dict] = mapped_column("metadata", JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), default="queued", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
 
 
 class RemediationPlan(Timestamped, Base):

@@ -93,7 +93,7 @@ def test_production_email_fails_closed_without_provider(monkeypatch):
 def test_production_configuration_requires_secure_origins_and_email():
     with pytest.raises(ValueError):
         Settings(app_env="production", jwt_secret="x" * 48, frontend_origin="http://localhost:3000", email_provider="disabled")
-    settings = Settings(app_env="production", jwt_secret="x" * 48, frontend_origin="https://app.example.com", email_provider="smtp", email_from="security@example.com", email_action_base_url="https://app.example.com", smtp_host="smtp.example.com")
+    settings = Settings(app_env="production", jwt_secret="x" * 48, frontend_origin="https://app.example.com", email_provider="smtp", email_from="security@example.com", email_action_base_url="https://app.example.com", smtp_host="smtp.example.com", execution_backend="container")
     assert settings.max_request_bytes == 1_048_576
 
 
@@ -158,6 +158,34 @@ def test_validation_execution_timeout_redacts_output(monkeypatch):
     assert "super-secret" not in result["stdout"] + result["stderr"]
     assert "[REDACTED]" in result["stdout"] + result["stderr"]
     assert result["workspace_metadata"]["workspace_destroyed"] is True
+
+
+def test_container_validation_is_network_isolated(monkeypatch):
+    captured = {}
+
+    def fake_git(args, cwd=None, timeout=60, token=None):
+        if args[0] == "clone":
+            from pathlib import Path
+            Path(args[-1]).mkdir(parents=True, exist_ok=True)
+        return "commit-container" if args[0] == "rev-parse" else ""
+
+    def fake_which(runtime):
+        return runtime
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return execution_service.subprocess.CompletedProcess(command, 0, stdout="PASS", stderr="")
+
+    monkeypatch.setattr(execution_service, "_run_git", fake_git)
+    monkeypatch.setattr(execution_service.shutil, "which", fake_which)
+    monkeypatch.setattr(execution_service.subprocess, "run", fake_run)
+    monkeypatch.setattr(execution_service, "get_settings", lambda: Settings(app_env="test", jwt_secret="x" * 48, execution_backend="container"))
+    result = execution_service.run_validation("https://github.com/example/repository.git", "main", "commit-container", "diff", "python_compile", 30)
+    assert result["status"] == "passed"
+    assert "--network" in captured["command"] and captured["command"][captured["command"].index("--network") + 1] == "none"
+    assert "--read-only" in captured["command"]
+    assert "--mount" in captured["command"]
+    assert result["workspace_metadata"]["isolation_backend"] == "container"
 
 
 @pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
@@ -237,6 +265,19 @@ def test_rate_limit_uses_redis(monkeypatch):
     assert main._rate_limit("redis-test", 2, 60) is True
     assert main._rate_limit("redis-test", 2, 60) is True
     assert main._rate_limit("redis-test", 2, 60) is False
+
+
+@pytest.mark.skipif(not os.getenv("SENTINELFORGE_REQUIRE_VALKEY_TESTS"), reason="Valkey integration is enabled in CI only")
+def test_rate_limit_uses_real_valkey():
+    key = f"integration-{uuid4().hex}"
+    client = main.redis.Redis.from_url(main.settings.rate_limit_redis_url, decode_responses=True)
+    client.delete(f"sentinelforge:ratelimit:{key}")
+    try:
+        assert main._rate_limit(key, 2, 60) is True
+        assert main._rate_limit(key, 2, 60) is True
+        assert main._rate_limit(key, 2, 60) is False
+    finally:
+        client.delete(f"sentinelforge:ratelimit:{key}")
 
 
 def test_cookie_secure_flag_follows_environment(monkeypatch):

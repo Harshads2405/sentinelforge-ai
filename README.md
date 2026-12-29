@@ -14,6 +14,15 @@ Ollama is optional for Day 1. Configure `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in 
 
 RAG uses a separate embedding model from the generation model. Configure `OLLAMA_EMBEDDING_MODEL=nomic-embed-text` and install/pull that model before ingesting knowledge documents.
 
+Production execution must set `EXECUTION_BACKEND=container` and use a rootless
+Podman/Docker-compatible runtime. Host execution is limited to development and
+tests. When `RAG_ASYNC_INGESTION=true`, schedule
+`backend/scripts/process_knowledge_jobs.py`; schedule
+`backend/scripts/enforce_retention.py` for evidence expiry.
+Schedule `backend/scripts/enforce_audit_retention.py` for bounded audit-event
+retention according to `AUDIT_RETENTION_DAYS`. Application APIs never expose
+an update/delete operation for audit events.
+
 ## Acceptance checks
 
 - `GET /health` and `GET /health/live` return service status.
@@ -22,6 +31,8 @@ RAG uses a separate embedding model from the generation model. Configure `OLLAMA
 - The frontend renders the platform foundation dashboard.
 - PostgreSQL and Valkey configuration is represented in `compose.yaml`.
 - Model availability is reported without failing when Ollama is absent.
+- Repository snapshots persist a secret-filtered source index with symbols and dependency metadata.
+- Repository code search and dependency graph APIs are project-scoped.
 
 ## Delivery rules
 

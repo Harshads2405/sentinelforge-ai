@@ -10,6 +10,12 @@
 - [ ] `pip-audit -r backend/requirements.txt` reports no known vulnerabilities.
 - [ ] `bandit -r backend/app -ll` passes.
 - [ ] `git diff --check` passes.
+- [ ] Valkey/Redis integration tests pass against the deployment service.
+- [ ] Repository source indexing is persisted and secret-file exclusion is verified.
+- [ ] Production execution uses `EXECUTION_BACKEND=container`, not host subprocesses.
+- [ ] Evidence retention worker has been scheduled and its first run recorded.
+- [ ] Audit retention worker has been scheduled and its first run recorded.
+- [ ] RAG ingestion worker is scheduled when asynchronous ingestion is enabled.
 
 ## Production configuration
 

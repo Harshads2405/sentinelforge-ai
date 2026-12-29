@@ -13,4 +13,12 @@ Required controls before enabling patch/test execution:
 - Capture stdout, stderr, exit status, resource usage, image/workspace digest, and approval ID in the audit trail.
 - Destroy the worker and workspace after every run, including failures.
 
-The implementation must not use `shell=True`, host-path mounts, privileged containers, or Docker socket access.
+The production implementation uses `EXECUTION_BACKEND=container` and invokes a
+rootless Podman/Docker-compatible runtime with `--network none`, a read-only
+root filesystem, dropped capabilities, no-new-privileges, PID/memory/CPU
+limits, a bounded tmpfs, and exactly one temporary workspace bind mount. The
+workspace is destroyed by the surrounding temporary-directory lifecycle.
+
+`EXECUTION_BACKEND=host` is retained only for local development and tests. The
+production configuration validator rejects it. The implementation must not use
+`shell=True`, privileged containers, credential mounts, or a Docker socket.
