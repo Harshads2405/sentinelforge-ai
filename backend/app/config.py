@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:7b"
     frontend_origin: str = "http://localhost:3000"
+    # Optional narrowly-scoped regex for trusted preview deployments. The
+    # default matches only this Vercel project; deployments can override it.
+    frontend_origin_regex: str | None = r"https://frontend-[a-z0-9-]+-harshads-projects-7220a8da\.vercel\.app"
     jwt_secret: str | None = None
     access_token_minutes: int = 15
     refresh_token_days: int = 7
