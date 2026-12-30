@@ -22,8 +22,9 @@ Open the Vercel URL supplied for the deployment. The free Render API may take up
 5. **Add a note** — record the conclusion or next action. Assign the incident to a valid project member when required.
 6. **Create a remediation plan** — describe the proposed change, risk, test strategy, and rollback strategy.
 7. **Review and approve** — submit the proposal for review. A permitted reviewer/admin must approve it; self-approval is rejected by policy.
-8. **Validate** — run the selected validation profile only after approval. Review the command, exit code, and redacted output.
-9. **Recover** — verify recovery, run the read-only replay, accept the evaluation, and finalize the incident.
+8. **Analyze with AI** — select **Analyze selected incident**. The request is queued durably in PostgreSQL; the UI polls the analysis run while the worker performs project-scoped retrieval and Ollama generation.
+9. **Validate** — run the selected validation profile only after approval. Review the command, exit code, and redacted output.
+10. **Recover** — verify recovery, run the read-only replay, accept the evaluation, and finalize the incident.
 
 ## Repository intelligence
 
@@ -44,6 +45,7 @@ Connect a public repository from the **Repository intelligence** panel and selec
 - The free PostgreSQL instance is temporary and requires an upgrade before its expiry date.
 - Free Valkey has no persistence guarantee.
 - Ollama is not hosted in the free deployment. AI analysis requires the local Ollama setup or a configured hosted model provider.
+- For local AI analysis, keep `process_analysis_jobs.py` running after enabling `RAG_ENABLED=true`; otherwise runs remain safely queued.
 
 ## Smoke-test checklist
 

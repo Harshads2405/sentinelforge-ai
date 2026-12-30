@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 import httpx
 from sqlalchemy import select
@@ -131,6 +132,47 @@ def build_incident_context(db: Session, incident: Incident) -> dict:
     )
 
 
+def _retryable_generation_error(error: Exception) -> bool:
+    if isinstance(error, (httpx.TimeoutException, httpx.NetworkError)):
+        return True
+    if isinstance(error, httpx.HTTPStatusError):
+        response = error.response
+        return response is None or response.status_code >= 500
+    # Ollama can return malformed JSON or an unsupported citation when a
+    # generation is truncated or otherwise unstable. Retry that bounded model
+    # output failure before returning a 502 to the caller.
+    if isinstance(error, ValueError):
+        return True
+    return False
+
+
+def _generate_with_retries(settings, prompt: str, context: dict) -> dict:
+    """Call Ollama and validate its output with bounded retries."""
+    last_error: Exception | None = None
+    for attempt in range(settings.ollama_generation_max_attempts):
+        try:
+            response = httpx.post(
+                f"{settings.ollama_base_url.rstrip('/')}/api/generate",
+                json={"model": settings.ollama_model, "prompt": prompt, "stream": False, "format": "json"},
+                timeout=settings.ollama_generation_timeout_seconds,
+            )
+            response.raise_for_status()
+            raw = response.json().get("response", "{}")
+            result = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(result, dict):
+                raise ValueError("Analysis provider returned an invalid result")
+            result = redact(result)
+            return validate_source_citations(result, context)
+        except Exception as error:
+            if not _retryable_generation_error(error):
+                raise
+            last_error = error
+            if attempt + 1 < settings.ollama_generation_max_attempts and settings.ollama_generation_retry_backoff_seconds:
+                time.sleep(settings.ollama_generation_retry_backoff_seconds * (2 ** attempt))
+    assert last_error is not None
+    raise last_error
+
+
 def generate_incident_analysis(context: dict) -> dict:
     settings = get_settings()
     prompt_context = _prompt_context(context)
@@ -139,15 +181,4 @@ def generate_incident_analysis(context: dict) -> dict:
         "Return JSON with keys summary, root_cause, candidate_paths, patch_diff, rationale, test_strategy, rollback_strategy, risk, confidence, source_citations. "
         "source_citations must contain only supplied knowledge document or chunk identifiers; use an empty list only when no knowledge was retrieved. Return a unified diff in patch_diff, do not include secrets, and do not invent file paths.\n\n" + json.dumps(prompt_context, sort_keys=True)
     )
-    response = httpx.post(
-        f"{settings.ollama_base_url.rstrip('/')}/api/generate",
-        json={"model": settings.ollama_model, "prompt": prompt, "stream": False, "format": "json"},
-        timeout=30,
-    )
-    response.raise_for_status()
-    raw = response.json().get("response", "{}")
-    result = json.loads(raw) if isinstance(raw, str) else raw
-    if not isinstance(result, dict):
-        raise ValueError("Analysis provider returned an invalid result")
-    result = redact(result)
-    return validate_source_citations(result, context)
+    return _generate_with_retries(settings, prompt, context)

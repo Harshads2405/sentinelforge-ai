@@ -1357,7 +1357,7 @@ def incident_timeline(incident_id: str, limit: int = Query(default=100, ge=1, le
                COALESCE(details, '{}'::json), NULL, created_at, created_at
         FROM audit_events
         WHERE project_id = CAST(:project_id AS uuid)
-          AND target_id = :incident_id
+          AND target_id = CAST(:incident_id AS text)
     """
     params = {"incident_id": str(incident.id), "project_id": str(project.id), "fingerprint": incident.fingerprint}
     total = db.execute(text(f"SELECT COUNT(*) FROM ({timeline_cte}) AS timeline"), params).scalar_one()  # nosec B608 - static SQL shape; values are bound parameters
@@ -1699,13 +1699,72 @@ def analyze_incident(incident_id: str, request: Request, user: User = Depends(cu
         raise HTTPException(status_code=502, detail="Analysis provider unavailable")
     return {"id": str(run.id), "incident_id": str(incident.id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": run.result, "error": run.error_message}
 
+@app.post("/api/v1/incidents/{incident_id}/remediation/analyze/async", status_code=202, tags=["remediation"])
+def queue_incident_analysis(incident_id: str, request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
+    """Queue analysis in PostgreSQL so Ollama never blocks the API request."""
+    incident, project, _ = _incident_for_access(db, incident_id, user, _role_set(Role.ADMIN, Role.DEVELOPER))
+    active_run = db.scalar(
+        select(AnalysisRun)
+        .where(AnalysisRun.incident_id == incident.id, AnalysisRun.status.in_(["queued", "running"]))
+        .order_by(AnalysisRun.created_at.desc())
+    )
+    if active_run:
+        return {
+            "id": str(active_run.id),
+            "incident_id": str(incident.id),
+            "status": active_run.status,
+            "provider": active_run.provider,
+            "model": active_run.model,
+            "input_hash": active_run.input_hash,
+            "result": None,
+            "error": None,
+            "deduplicated": True,
+        }
+    context = build_incident_context(db, incident)
+    input_hash = hashlib.sha256(json.dumps(context, sort_keys=True, default=str).encode()).hexdigest()
+    snapshot_id = context.get("repository", {}).get("snapshot_id")
+    run = AnalysisRun(
+        project_id=project.id,
+        incident_id=incident.id,
+        repository_snapshot_id=snapshot_id,
+        requested_by_user_id=user.id,
+        provider="ollama",
+        model=settings.ollama_model,
+        status="queued",
+        input_hash=input_hash,
+        input_context=context,
+        context_metadata={
+            "evidence_count": len(context.get("evidence", [])),
+            "timeline_count": len(context.get("timeline", [])),
+            "knowledge_count": 0,
+            "rag_status": "queued",
+            "has_repository_snapshot": bool(snapshot_id),
+        },
+    )
+    db.add(run)
+    db.flush()
+    _audit(
+        db,
+        user.id,
+        project.organization_id,
+        "remediation.analysis.queued",
+        "success",
+        request_id=request.headers.get("x-request-id"),
+        details={"analysis_run_id": str(run.id), "input_hash": input_hash},
+        project_id=project.id,
+        target_type="analysis_run",
+        target_id=str(run.id),
+    )
+    db.commit()
+    return {"id": str(run.id), "incident_id": str(incident.id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": None, "error": None, "deduplicated": False}
+
 @app.get("/api/v1/analysis-runs/{run_id}", tags=["remediation"])
 def get_analysis_run(run_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> dict:
     run = db.get(AnalysisRun, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Analysis run not found")
     _project_access(db, user, str(run.project_id), _role_set(Role.ADMIN, Role.DEVELOPER, Role.REVIEWER, Role.VIEWER))
-    return {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "result": run.result, "error": run.error_message, "started_at": run.started_at, "completed_at": run.completed_at}
+    return {"id": str(run.id), "incident_id": str(run.incident_id), "status": run.status, "provider": run.provider, "model": run.model, "input_hash": run.input_hash, "context_metadata": run.context_metadata, "attempts": run.attempts, "result": run.result, "error": run.error_message, "started_at": run.started_at, "completed_at": run.completed_at}
 
 def _proposal_text(result: dict, key: str, limit: int) -> str:
     value = result.get(key)

@@ -47,9 +47,26 @@ PostgreSQL database:
 python .\backend\scripts\process_knowledge_jobs.py --limit 50
 ```
 
+When the AI analysis queue is enabled, run one or more analysis workers against
+the same PostgreSQL database as well:
+
+```powershell
+python .\backend\scripts\process_analysis_jobs.py --limit 10
+```
+
+The analysis API returns `202 Accepted` with a queued analysis ID. The worker
+claims queued runs with PostgreSQL row locks, performs project-scoped retrieval
+and Ollama generation, then persists `completed` or `failed` status and an
+audit event. Monitor queued/running/failed analysis runs and keep this worker
+under the same scheduler and restart policy as the ingestion worker.
+
 Schedule the worker with the deployment scheduler and monitor queued, retrying,
 and terminally failed jobs. It uses PostgreSQL row locks so multiple workers
 can run without claiming the same job.
+
+Analysis jobs use bounded retries and a stale-worker lease timeout. A crashed
+worker is reclaimed after `ANALYSIS_JOB_STALE_TIMEOUT_SECONDS`; jobs stop after
+`ANALYSIS_JOB_MAX_ATTEMPTS` and remain auditable as terminal failures.
 
 Run evidence retention as a separate scheduled operation:
 

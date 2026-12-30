@@ -12,9 +12,10 @@ from app import email_service
 from app import rag_service
 from app import execution_service
 from app import repository_indexer
+from scripts import process_analysis_jobs
 from app.config import Settings
 from app.db import SessionLocal
-from app.models import ApiKey, AuditEvent, ExternalIdentity, KnowledgeDocument, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
+from app.models import AnalysisRun, ApiKey, AuditEvent, ExternalIdentity, KnowledgeDocument, OidcLoginState, Organization, OrganizationMember, Project, ProjectMember, RecoveryRun, RemediationExecution, RemediationProposal, Repository, RepositorySnapshot, Service, User
 
 
 def _db_available() -> bool:
@@ -1040,6 +1041,7 @@ def test_day7_oidc_authorization_code_linking_and_state_replay(monkeypatch):
             assert {"auth.oidc.provisioned", "auth.oidc.login.success"}.issubset(actions)
     finally:
         with SessionLocal() as db:
+            db.execute(delete(OidcLoginState).where(OidcLoginState.provider == "oidc", OidcLoginState.state_hash == main.hashlib.sha256(b"state-value").hexdigest()))
             if user_id:
                 db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
             if organization_id:
@@ -1394,3 +1396,78 @@ def test_authentication_acceptance_flow(monkeypatch):
                     if org:
                         db.delete(org)
                 db.commit()
+
+
+@pytest.mark.skipif(_skip_db_test(), reason="PostgreSQL is not available")
+def test_async_analysis_is_durable_and_worker_completes(monkeypatch):
+    monkeypatch.setattr(main, "_rate_limit", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        process_analysis_jobs,
+        "get_settings",
+        lambda: Settings(app_env="test", jwt_secret="x" * 48, rag_enabled=True, rag_async_ingestion=True),
+    )
+    monkeypatch.setattr(
+        process_analysis_jobs,
+        "search_knowledge_chunks",
+        lambda *args, **kwargs: [{"chunk_id": "chunk-1", "document_id": "doc-1", "content": "pool evidence"}],
+    )
+    monkeypatch.setattr(
+        process_analysis_jobs,
+        "generate_incident_analysis",
+        lambda context: {"summary": "safe analysis", "root_cause": "pool exhaustion", "source_citations": ["chunk-1"]},
+    )
+    email = f"async-analysis-{uuid4().hex[:8]}@example.com"
+    password = "CorrectHorseBattery12!"
+    client = TestClient(main.app)
+    organization_id = None
+    project_id = None
+    user_id = None
+    try:
+        registered = client.post("/api/v1/auth/register", json={"email": email, "password": password, "organization_name": "Async Analysis Org"})
+        assert registered.status_code == 201
+        headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.email_normalized == email))
+            user_id = user.id
+            organization_id = db.scalar(select(OrganizationMember.organization_id).where(OrganizationMember.user_id == user.id))
+        project = client.post("/api/v1/projects", headers=headers, json={"name": "Async Analysis Project"})
+        assert project.status_code == 201
+        project_id = project.json()["id"]
+        incident = client.post(
+            f"/api/v1/projects/{project_id}/incidents",
+            headers=headers,
+            json={"title": "Pool exhaustion", "severity": "error", "fingerprint": f"async-{uuid4().hex}"},
+        )
+        assert incident.status_code == 201
+        queued = client.post(f"/api/v1/incidents/{incident.json()['id']}/remediation/analyze/async", headers=headers)
+        assert queued.status_code == 202
+        assert queued.json()["status"] == "queued"
+        run_id = queued.json()["id"]
+        with SessionLocal() as db:
+            run = db.get(AnalysisRun, run_id)
+            assert run is not None and run.status == "queued" and run.input_context is not None
+        assert process_analysis_jobs.process_analysis_run(run_id) == "completed"
+        completed = client.get(f"/api/v1/analysis-runs/{run_id}", headers=headers)
+        assert completed.status_code == 200
+        assert completed.json()["status"] == "completed"
+        assert completed.json()["result"]["source_citations"] == ["chunk-1"]
+        with SessionLocal() as db:
+            actions = set(db.scalars(select(AuditEvent.action).where(AuditEvent.organization_id == organization_id)).all())
+            assert {"remediation.analysis.queued", "remediation.analysis.completed"}.issubset(actions)
+    finally:
+        with SessionLocal() as db:
+            if user_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.actor_user_id == user_id))
+            if organization_id:
+                db.execute(delete(AuditEvent).where(AuditEvent.organization_id == organization_id))
+            if project_id:
+                db.execute(delete(Project).where(Project.id == project_id))
+            if organization_id:
+                organization = db.get(Organization, organization_id)
+                if organization:
+                    db.delete(organization)
+            if user_id:
+                user = db.get(User, user_id)
+                if user:
+                    db.delete(user)
+            db.commit()

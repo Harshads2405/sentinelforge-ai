@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     valkey_url: str = "redis://localhost:6379/0"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5-coder:7b"
+    ollama_generation_timeout_seconds: int = 180
+    ollama_generation_max_attempts: int = 2
+    ollama_generation_retry_backoff_seconds: float = 0.5
     frontend_origin: str = "http://localhost:3000"
     # Optional narrowly-scoped regex for trusted preview deployments. The
     # default matches only this Vercel project; deployments can override it.
@@ -76,6 +79,9 @@ class Settings(BaseSettings):
     rag_async_ingestion: bool = False
     rag_job_max_attempts: int = 5
     rag_job_retry_backoff_seconds: int = 30
+    analysis_job_max_attempts: int = 3
+    analysis_job_retry_backoff_seconds: int = 30
+    analysis_job_stale_timeout_seconds: int = 900
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")
@@ -115,6 +121,12 @@ class Settings(BaseSettings):
             raise ValueError("OLLAMA_EMBEDDING_TIMEOUT_SECONDS must be between 1 and 120")
         if self.ollama_embedding_retry_backoff_seconds < 0 or self.ollama_embedding_retry_backoff_seconds > 10:
             raise ValueError("OLLAMA_EMBEDDING_RETRY_BACKOFF_SECONDS must be between 0 and 10")
+        if self.ollama_generation_timeout_seconds < 1 or self.ollama_generation_timeout_seconds > 900:
+            raise ValueError("OLLAMA_GENERATION_TIMEOUT_SECONDS must be between 1 and 900")
+        if self.ollama_generation_max_attempts < 1 or self.ollama_generation_max_attempts > 3:
+            raise ValueError("OLLAMA_GENERATION_MAX_ATTEMPTS must be between 1 and 3")
+        if self.ollama_generation_retry_backoff_seconds < 0 or self.ollama_generation_retry_backoff_seconds > 10:
+            raise ValueError("OLLAMA_GENERATION_RETRY_BACKOFF_SECONDS must be between 0 and 10")
         if self.execution_backend not in {"host", "container"}:
             raise ValueError("EXECUTION_BACKEND must be host or container")
         if self.execution_container_pids_limit < 16 or self.execution_container_pids_limit > 4096:
@@ -131,6 +143,12 @@ class Settings(BaseSettings):
             raise ValueError("RAG_JOB_MAX_ATTEMPTS must be between 1 and 20")
         if self.rag_job_retry_backoff_seconds < 1 or self.rag_job_retry_backoff_seconds > 3600:
             raise ValueError("RAG_JOB_RETRY_BACKOFF_SECONDS must be between 1 and 3600")
+        if self.analysis_job_max_attempts < 1 or self.analysis_job_max_attempts > 10:
+            raise ValueError("ANALYSIS_JOB_MAX_ATTEMPTS must be between 1 and 10")
+        if self.analysis_job_retry_backoff_seconds < 1 or self.analysis_job_retry_backoff_seconds > 3600:
+            raise ValueError("ANALYSIS_JOB_RETRY_BACKOFF_SECONDS must be between 1 and 3600")
+        if self.analysis_job_stale_timeout_seconds < 60 or self.analysis_job_stale_timeout_seconds > 86400:
+            raise ValueError("ANALYSIS_JOB_STALE_TIMEOUT_SECONDS must be between 60 and 86400")
         elif not self.jwt_secret:
             raise ValueError("JWT_SECRET must be set; generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
         return self

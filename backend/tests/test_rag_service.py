@@ -88,3 +88,88 @@ def test_prompt_injection_is_neutralized_and_citations_are_validated(monkeypatch
 
     with pytest.raises(ValueError, match="unsupported knowledge citation"):
         analysis_service.validate_source_citations({"source_citations": ["not-supplied"]}, {"retrieved_knowledge": [{"chunk_id": "chunk-1"}]})
+
+
+def test_generate_incident_analysis_retries_transient_timeout(monkeypatch):
+    settings = Settings(
+        app_env="test",
+        jwt_secret="x" * 48,
+        ollama_generation_timeout_seconds=180,
+        ollama_generation_max_attempts=2,
+        ollama_generation_retry_backoff_seconds=0,
+    )
+    calls = {"count": 0, "timeout": None}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"response": '{"summary":"recovered","source_citations":[]}'}
+
+    def flaky_post(*args, **kwargs):
+        calls["count"] += 1
+        calls["timeout"] = kwargs["timeout"]
+        if calls["count"] == 1:
+            raise httpx.ReadTimeout("ollama generation timed out")
+        return FakeResponse()
+
+    monkeypatch.setattr(analysis_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(analysis_service.httpx, "post", flaky_post)
+    result = analysis_service.generate_incident_analysis({"incident": {"title": "pool"}})
+
+    assert result["summary"] == "recovered"
+    assert calls == {"count": 2, "timeout": 180}
+
+
+def test_generate_incident_analysis_fails_after_bounded_retries(monkeypatch):
+    settings = Settings(
+        app_env="test",
+        jwt_secret="x" * 48,
+        ollama_generation_max_attempts=2,
+        ollama_generation_retry_backoff_seconds=0,
+    )
+    calls = {"count": 0}
+
+    def unavailable(*args, **kwargs):
+        calls["count"] += 1
+        raise httpx.ConnectError("ollama unavailable")
+
+    monkeypatch.setattr(analysis_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(analysis_service.httpx, "post", unavailable)
+    with pytest.raises(httpx.ConnectError):
+        analysis_service.generate_incident_analysis({"incident": {"title": "pool"}})
+    assert calls["count"] == 2
+
+
+def test_generate_incident_analysis_retries_invalid_model_output(monkeypatch):
+    settings = Settings(
+        app_env="test",
+        jwt_secret="x" * 48,
+        ollama_generation_max_attempts=2,
+        ollama_generation_retry_backoff_seconds=0,
+    )
+    calls = {"count": 0}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            if calls["count"] == 1:
+                return {"response": '{"summary":"bad citation","source_citations":["not-retrieved"]}'}
+            return {"response": '{"summary":"recovered","source_citations":["chunk-1"]}'}
+
+    def flaky_post(*args, **kwargs):
+        calls["count"] += 1
+        return FakeResponse()
+
+    monkeypatch.setattr(analysis_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(analysis_service.httpx, "post", flaky_post)
+    result = analysis_service.generate_incident_analysis(
+        {"incident": {"title": "pool"}, "retrieved_knowledge": [{"chunk_id": "chunk-1", "content": "pool evidence"}]}
+    )
+
+    assert result["summary"] == "recovered"
+    assert result["source_citations"] == ["chunk-1"]
+    assert calls["count"] == 2
