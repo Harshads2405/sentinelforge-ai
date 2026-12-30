@@ -98,6 +98,38 @@ def test_production_configuration_requires_secure_origins_and_email():
     assert settings.max_request_bytes == 1_048_576
 
 
+def test_production_rag_rejects_local_ollama_endpoint():
+    with pytest.raises(ValueError, match="localhost OLLAMA_BASE_URL"):
+        Settings(
+            app_env="production",
+            jwt_secret="x" * 48,
+            frontend_origin="https://app.example.com",
+            email_provider="smtp",
+            email_from="security@example.com",
+            email_action_base_url="https://app.example.com",
+            smtp_host="smtp.example.com",
+            execution_backend="container",
+            rag_enabled=True,
+            rag_async_ingestion=True,
+            ollama_base_url="http://127.0.0.1:11434",
+        )
+
+    settings = Settings(
+        app_env="production",
+        jwt_secret="x" * 48,
+        frontend_origin="https://app.example.com",
+        email_provider="smtp",
+        email_from="security@example.com",
+        email_action_base_url="https://app.example.com",
+        smtp_host="smtp.example.com",
+        execution_backend="container",
+        rag_enabled=True,
+        rag_async_ingestion=True,
+        ollama_base_url="https://ollama.internal.example.com",
+    )
+    assert settings.ollama_base_url.startswith("https://")
+
+
 def test_security_headers_and_request_size_limit(monkeypatch):
     monkeypatch.setattr(main.settings, "max_request_bytes", 1024)
     client = TestClient(main.app)

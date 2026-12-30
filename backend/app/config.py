@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import urlparse
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -135,6 +136,12 @@ class Settings(BaseSettings):
             raise ValueError("Production execution requires EXECUTION_BACKEND=container")
         if self.app_env.strip().lower() == "production" and self.rag_enabled and not self.rag_async_ingestion:
             raise ValueError("Production RAG requires RAG_ASYNC_INGESTION=true")
+        if self.app_env.strip().lower() == "production" and self.rag_enabled:
+            ollama_url = urlparse(self.ollama_base_url)
+            if ollama_url.scheme not in {"http", "https"} or not ollama_url.hostname:
+                raise ValueError("Production RAG requires OLLAMA_BASE_URL to be a valid reachable HTTP(S) URL")
+            if ollama_url.hostname.lower() in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError("Production RAG cannot use a localhost OLLAMA_BASE_URL; configure a reachable model service")
         if self.rag_top_k < 1 or self.rag_top_k > 50:
             raise ValueError("RAG_TOP_K must be between 1 and 50")
         if self.rag_chunk_overlap < 0 or self.rag_chunk_overlap >= self.rag_chunk_size:
